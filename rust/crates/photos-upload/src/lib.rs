@@ -1,7 +1,11 @@
 //! Uploading folders of photos and videos, as Ente Desktop does for drag and
-//! drop: file kinds, album planning and Google Takeout sidecars.
+//! drop: file kinds, album planning, Google Takeout sidecars, dates from file
+//! names, Live Photo pairing and the index of files already uploaded.
 
+pub mod date;
+pub mod existing;
 pub mod kind;
+pub mod live;
 pub mod plan;
 pub mod takeout;
 

@@ -3039,6 +3039,9 @@ dependencies = [
 name = "ente-photos-upload"
 version = "0.0.0"
 dependencies = [
+ "chrono",
+ "ente-core",
+ "ente-photos",
  "log",
  "serde_json",
 ]
