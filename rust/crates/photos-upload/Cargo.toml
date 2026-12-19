@@ -6,9 +6,16 @@ publish = false
 [dependencies]
 chrono.workspace = true
 ente-core.workspace = true
+ente-exif.workspace = true
+ente-image.workspace = true
 ente-photos.workspace = true
 log.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+image.workspace = true
+tempfile.workspace = true

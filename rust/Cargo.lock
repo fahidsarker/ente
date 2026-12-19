@@ -3041,9 +3041,14 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "ente-core",
+ "ente-exif",
+ "ente-image",
  "ente-photos",
+ "image",
  "log",
+ "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

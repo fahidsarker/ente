@@ -184,16 +184,22 @@ impl<Tz: TimeZone> Clock<'_, Tz> {
         self.zone.from_local_datetime(&local).earliest()
     }
 
-    /// A local time, moved past a daylight-saving gap the way JavaScript's
-    /// `Date` does: read with the offset in force before the gap.
     fn shifted(&self, local: NaiveDateTime) -> Option<DateTime<Tz>> {
-        self.exact(local).or_else(|| {
-            let before = self.exact(local.checked_sub_signed(TimeDelta::days(1))?)?;
-            let offset = before.naive_local() - before.naive_utc();
-            let utc = local.checked_sub_signed(offset)?;
-            Some(self.zone.from_utc_datetime(&utc))
-        })
+        local_time(self.zone, local)
     }
+}
+
+/// A wall-clock time in `zone` as JavaScript's `Date` reads it: the earlier
+/// time when it's ambiguous, and with the offset in force before a
+/// daylight-saving gap when it falls in one.
+pub(crate) fn local_time<Tz: TimeZone>(zone: &Tz, local: NaiveDateTime) -> Option<DateTime<Tz>> {
+    let exact = |local: NaiveDateTime| zone.from_local_datetime(&local).earliest();
+    exact(local).or_else(|| {
+        let before = exact(local.checked_sub_signed(TimeDelta::days(1))?)?;
+        let offset = before.naive_local() - before.naive_utc();
+        let utc = local.checked_sub_signed(offset)?;
+        Some(zone.from_utc_datetime(&utc))
+    })
 }
 
 fn calendar_date(parts: &Parts) -> Option<NaiveDate> {
