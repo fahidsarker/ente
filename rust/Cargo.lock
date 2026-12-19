@@ -3036,6 +3036,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ente-photos-upload"
+version = "0.0.0"
+dependencies = [
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "ente-photos-wasm"
 version = "0.0.0"
 dependencies = [

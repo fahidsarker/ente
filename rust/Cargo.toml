@@ -48,6 +48,7 @@ members = [
     "crates/photobook",
     "crates/photos",
     "crates/photos-export",
+    "crates/photos-upload",
     "crates/space",
     "crates/test-support",
     "crates/vecdb",

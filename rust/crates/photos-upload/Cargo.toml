@@ -1,0 +1,11 @@
+[package]
+name = "ente-photos-upload"
+edition.workspace = true
+publish = false
+
+[dependencies]
+log.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
