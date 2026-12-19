@@ -359,3 +359,182 @@ fn preserves_unknown_types_roles_and_raw_metadata() -> std::result::Result<(), s
     assert_eq!(encoded_file["action"], raw_file["action"]);
     Ok(())
 }
+
+fn open_b64(data: &serde_json::Value, nonce: &serde_json::Value, key: &Key) -> Vec<u8> {
+    let decode = |value: &serde_json::Value| b64::decode(value.as_str().unwrap()).unwrap();
+    secretbox::decrypt(
+        &decode(data),
+        &Nonce::try_from_slice(&decode(nonce)).unwrap(),
+        key,
+    )
+    .unwrap()
+}
+
+fn captured_body(request: &mockito::Request, body: &std::sync::Mutex<serde_json::Value>) -> bool {
+    *body.lock().unwrap() = serde_json::from_slice(request.body().unwrap()).unwrap();
+    true
+}
+
+#[tokio::test]
+async fn create_album_posts_a_locked_key_and_encrypted_name() -> Result<()> {
+    let mut server = Server::new_async().await;
+    let session = test_session(server.url())?;
+    let body = std::sync::Arc::new(std::sync::Mutex::new(json!(null)));
+    let seen = body.clone();
+    let mut created = minimal_collection_json(77, 1, 500);
+    created["encryptedName"] = json!("name");
+    let mock = server
+        .mock("POST", "/collections")
+        .match_request(move |request| captured_body(request, &seen))
+        .with_status(200)
+        .with_body(json!({"collection": created}).to_string())
+        .expect(1)
+        .create_async()
+        .await;
+
+    let album = create_album(&session, "Trip 2024").await?;
+    mock.assert_async().await;
+    let body = body.lock().unwrap().clone();
+    assert_eq!(album.collection.id, 77);
+    assert_eq!(body["type"], json!("album"));
+    assert_eq!(body["attributes"], json!({"version": 1}));
+    assert_eq!(
+        open_b64(
+            &body["encryptedKey"],
+            &body["keyDecryptionNonce"],
+            &session.master_key
+        ),
+        album.key.as_bytes()
+    );
+    let stored = StoredCollectionKey {
+        collection_id: 77,
+        owner_id: 1,
+        kek_encrypted_key: body["kekEncryptedKey"].as_str(),
+        kek_key_decryption_nonce: body["kekKeyDecryptionNonce"].as_str(),
+        ..Default::default()
+    };
+    assert_eq!(open_collection_key(&session, stored)?, album.key);
+    assert_eq!(
+        open_b64(
+            &body["encryptedName"],
+            &body["nameDecryptionNonce"],
+            &album.key
+        ),
+        b"Trip 2024"
+    );
+    let keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        keys,
+        [
+            "attributes",
+            "encryptedKey",
+            "encryptedName",
+            "kekEncryptedKey",
+            "kekKeyDecryptionNonce",
+            "keyDecryptionNonce",
+            "nameDecryptionNonce",
+            "type",
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_album_rejects_a_foreign_or_invalid_response() -> Result<()> {
+    let mut server = Server::new_async().await;
+    let session = test_session(server.url())?;
+    for (status, collection) in [
+        (200, minimal_collection_json(77, 2, 500)),
+        (200, minimal_collection_json(0, 1, 500)),
+        (403, minimal_collection_json(77, 1, 500)),
+    ] {
+        let mock = server
+            .mock("POST", "/collections")
+            .with_status(status)
+            .with_body(json!({"collection": collection}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let result = create_album(&session, "Trip").await;
+        assert!(if status == 200 {
+            matches!(result, Err(Error::InvalidCollection { .. }))
+        } else {
+            matches!(result, Err(Error::Http(_)))
+        });
+        mock.assert_async().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_files_wraps_each_key_with_the_album_key_in_batches() -> Result<()> {
+    let mut server = Server::new_async().await;
+    let session = test_session(server.url())?;
+    let album_key = Key::generate();
+    let file_keys: Vec<Key> = (0..1001).map(|_| Key::generate()).collect();
+    let files: Vec<FileKey<'_>> = file_keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| FileKey {
+            id: index as i64 + 1,
+            key,
+        })
+        .collect();
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    let mock = server
+        .mock("POST", "/collections/add-files")
+        .match_request(move |request| {
+            let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            seen.lock().unwrap().push(body);
+            true
+        })
+        .with_status(200)
+        .expect(2)
+        .create_async()
+        .await;
+
+    add_files(&session, 42, &album_key, &files).await?;
+    mock.assert_async().await;
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies
+            .iter()
+            .map(|b| b["files"].as_array().unwrap().len())
+            .collect::<Vec<_>>(),
+        [1000, 1]
+    );
+    let items: Vec<_> = bodies
+        .iter()
+        .flat_map(|body| {
+            assert_eq!(body["collectionID"], json!(42));
+            body["files"].as_array().unwrap().clone()
+        })
+        .collect();
+    for (item, file) in items.iter().zip(&files) {
+        assert_eq!(item["id"], json!(file.id));
+        assert_eq!(item.as_object().unwrap().len(), 3);
+        assert_eq!(
+            open_b64(
+                &item["encryptedKey"],
+                &item["keyDecryptionNonce"],
+                &album_key
+            ),
+            file.key.as_bytes()
+        );
+    }
+
+    mock.remove_async().await;
+    let rejected = server
+        .mock("POST", "/collections/add-files")
+        .with_status(403)
+        .expect(1)
+        .create_async()
+        .await;
+    assert!(matches!(
+        add_files(&session, 42, &album_key, &files[..1]).await,
+        Err(Error::Http(_))
+    ));
+    rejected.assert_async().await;
+    Ok(())
+}

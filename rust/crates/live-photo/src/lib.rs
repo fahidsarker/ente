@@ -178,6 +178,37 @@ pub fn extract_to_directory(archive_path: &Path, output_directory: &Path) -> Res
     })
 }
 
+/// Builds a Live Photo archive with entries `image.<ext>` and `video.<ext>`,
+/// taking each extension from the component's file name as is.
+pub fn encode(
+    image_name: &str,
+    image: &[u8],
+    video_name: &str,
+    video: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (component, file_name, bytes) in [
+        (Component::Image, image_name, image),
+        (Component::Video, video_name, video),
+    ] {
+        let name = match file_name.rsplit_once('.') {
+            Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+                format!("{}.{extension}", component.name())
+            }
+            _ => component.name().to_owned(),
+        };
+        if parse_name(&name).map(|(parsed, _)| parsed) != Some(component) {
+            return Err(Error::Components);
+        }
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .large_file(u32::try_from(bytes.len()).is_err());
+        zip.start_file(name, options)?;
+        zip.write_all(bytes)?;
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
 fn parse_name(name: &str) -> Option<(Component, &str)> {
     let (component, extension) = if let Some(extension) = name.strip_prefix("image") {
         (Component::Image, extension)
@@ -301,6 +332,56 @@ mod tests {
             .unwrap();
             assert_eq!(parts[0].extension, names[1].strip_prefix("image").unwrap());
             assert_eq!(parts[1].extension, names[0].strip_prefix("video").unwrap());
+        }
+    }
+
+    #[test]
+    fn encoded_archives_extract_to_the_same_components() {
+        for (image_name, video_name, extensions) in [
+            ("IMG_0001.HEIC", "IMG_0001.MOV", [".HEIC", ".MOV"]),
+            ("photo.v2.jpg", "clip.mp4", [".jpg", ".mp4"]),
+            ("image", ".hidden", ["", ""]),
+            ("trailing.", "clip.mov", ["", ".mov"]),
+        ] {
+            let image = vec![1; 3 * 1024 * 1024];
+            let video = b"video bytes".to_vec();
+            let archive = encode(image_name, &image, video_name, &video).unwrap();
+            let parts = extract(Cursor::new(archive), |_, _| Ok(Vec::new())).unwrap();
+            assert_eq!(parts[0].extension, extensions[0], "{image_name}");
+            assert_eq!(parts[1].extension, extensions[1], "{video_name}");
+            assert_eq!(parts[0].writer, image);
+            assert_eq!(parts[1].writer, video);
+        }
+
+        let archive = encode("a.jpg", b"image", "b.mov", b"video").unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(archive)).unwrap();
+        for index in 0..zip.len() {
+            assert_eq!(
+                zip.by_index(index).unwrap().compression(),
+                zip::CompressionMethod::Stored
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("live-photo.zip");
+        std::fs::write(
+            &archive_path,
+            encode("a.jpg", b"image", "b.mov", b"video").unwrap(),
+        )
+        .unwrap();
+        let files = extract_to_directory(&archive_path, output.path()).unwrap();
+        assert_eq!(std::fs::read(files.image.path).unwrap(), b"image");
+        assert_eq!(std::fs::read(files.video.path).unwrap(), b"video");
+    }
+
+    #[test]
+    fn encode_rejects_extensions_extract_cannot_read() {
+        for (image_name, video_name) in [("a.j/pg", "b.mov"), ("a.jpg", "b.m\\ov")] {
+            assert!(matches!(
+                encode(image_name, b"image", video_name, b"video"),
+                Err(Error::Components)
+            ));
         }
     }
 

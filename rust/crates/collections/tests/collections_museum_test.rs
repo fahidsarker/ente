@@ -24,6 +24,7 @@ fn collections_and_files_diff_against_museum() -> TestResult {
             old_folders_and_favorites_get_encrypted_names(museum).await?;
             shares_carry_classical_and_pq_copies(museum).await?;
             new_albums_get_a_kek_copy(museum).await?;
+            created_albums_take_added_files(museum).await?;
             pending_files_review(museum).await?;
             files_diff_equal_timestamp_boundaries(museum).await
         })
@@ -808,6 +809,42 @@ async fn new_albums_get_a_kek_copy(museum: &Museum) -> TestResult {
         owner.user_id
     ))?;
     assert!(collection(&session, id).await?.open_key(&session).is_err());
+    Ok(())
+}
+
+async fn created_albums_take_added_files(museum: &Museum) -> TestResult {
+    let endpoint = museum.endpoint();
+    let owner = account_fixture::create_account(endpoint, "upload-owner").await?;
+    let session = owner.session(endpoint, "ente-collections-e2e")?;
+    let (source_id, source_key) = photos_fixture::create_album(&session, "Source").await?;
+    let mut uploaded = Vec::new();
+    for title in ["a.jpg", "b.jpg"] {
+        uploaded.push(
+            photos_fixture::upload_file(&session, source_id, &source_key, PAYLOAD, title, None)
+                .await?,
+        );
+    }
+
+    let album = client::create_album(&session, "Trip 2024").await?;
+    assert_eq!(album.collection.kind, "album");
+    let fetched = collection(&session, album.collection.id).await?;
+    assert_eq!(fetched.open_key(&session)?, album.key);
+    assert_eq!(fetched.open_name_bytes(&album.key)?, b"Trip 2024");
+    assert!(fetched.kek_encrypted_key.is_some());
+
+    let files: Vec<_> = uploaded
+        .iter()
+        .map(|(id, key)| client::FileKey { id: *id, key })
+        .collect();
+    client::add_files(&session, album.collection.id, &album.key, &files).await?;
+    let added = client::files_diff(&session, album.collection.id, 0).await?;
+    let mut opened = added
+        .files
+        .iter()
+        .map(|file| Ok((file.id, file.open_key(&album.key)?)))
+        .collect::<TestResult<Vec<_>>>()?;
+    opened.sort_by_key(|(id, _)| *id);
+    assert_eq!(opened, uploaded);
     Ok(())
 }
 

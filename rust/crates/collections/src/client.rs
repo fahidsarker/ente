@@ -5,7 +5,10 @@ use ente_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{CollectionFileRef, Error, Result, StoredCollectionKey, open_collection_key};
+use crate::{
+    CollectionFileRef, Error, LockedCollectionKey, Result, StoredCollectionKey,
+    lock_collection_key, open_collection_key,
+};
 
 pub struct CollectionPage {
     pub collections: Vec<Collection>,
@@ -199,6 +202,123 @@ pub async fn review_pending_files(
     }
     Ok(())
 }
+
+pub struct CreatedAlbum {
+    pub collection: Collection,
+    pub key: Key,
+}
+
+pub async fn create_album(session: &Session, name: &str) -> Result<CreatedAlbum> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        encrypted_key: String,
+        key_decryption_nonce: String,
+        kek_encrypted_key: String,
+        kek_key_decryption_nonce: String,
+        encrypted_name: String,
+        name_decryption_nonce: String,
+        #[serde(rename = "type")]
+        kind: &'static str,
+        attributes: Attributes,
+    }
+    #[derive(Serialize)]
+    struct Attributes {
+        version: u8,
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        collection: Collection,
+    }
+    let key = Key::generate();
+    let LockedCollectionKey {
+        encrypted_key,
+        key_decryption_nonce,
+        kek_encrypted_key,
+        kek_key_decryption_nonce,
+    } = lock_collection_key(session, &key)?;
+    let name = secretbox::encrypt(name.as_bytes(), &key);
+    let response: Response = session
+        .api
+        .post("/collections")
+        .json(&Request {
+            encrypted_key,
+            key_decryption_nonce,
+            kek_encrypted_key,
+            kek_key_decryption_nonce,
+            encrypted_name: b64::encode(&name.encrypted_data),
+            name_decryption_nonce: b64::encode(name.nonce.as_bytes()),
+            kind: "album",
+            attributes: Attributes { version: 1 },
+        })
+        .send()
+        .await?
+        .error_for_code()
+        .await?
+        .json()
+        .await?;
+    let collection = response.collection;
+    if collection.id <= 0 || collection.owner.id != session.user_id {
+        return Err(Error::InvalidCollection {
+            id: collection.id,
+            reason: "created album has an invalid identity",
+        });
+    }
+    Ok(CreatedAlbum { collection, key })
+}
+
+pub struct FileKey<'a> {
+    pub id: i64,
+    pub key: &'a Key,
+}
+
+pub async fn add_files(
+    session: &Session,
+    collection_id: i64,
+    collection_key: &Key,
+    files: &[FileKey<'_>],
+) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Item {
+        id: i64,
+        encrypted_key: String,
+        key_decryption_nonce: String,
+    }
+    #[derive(Serialize)]
+    struct Request<'a> {
+        #[serde(rename = "collectionID")]
+        collection_id: i64,
+        files: &'a [Item],
+    }
+    for batch in files.chunks(ADD_FILES_BATCH_SIZE) {
+        let items: Vec<Item> = batch
+            .iter()
+            .map(|file| {
+                let wrapped = secretbox::encrypt(file.key.as_bytes(), collection_key);
+                Item {
+                    id: file.id,
+                    encrypted_key: b64::encode(&wrapped.encrypted_data),
+                    key_decryption_nonce: b64::encode(wrapped.nonce.as_bytes()),
+                }
+            })
+            .collect();
+        session
+            .api
+            .post("/collections/add-files")
+            .json(&Request {
+                collection_id,
+                files: &items,
+            })
+            .send()
+            .await?
+            .error_for_code()
+            .await?;
+    }
+    Ok(())
+}
+
+const ADD_FILES_BATCH_SIZE: usize = 1000;
 
 pub struct TrashPage {
     pub entries: Vec<TrashEntry>,
