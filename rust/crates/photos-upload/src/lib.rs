@@ -1,7 +1,8 @@
 //! Uploading folders of photos and videos, as Ente Desktop does for drag and
-//! drop: file kinds, album planning, Google Takeout sidecars, dates from file
-//! names, Live Photo pairing, the index of files already uploaded, content
-//! hashes, metadata, thumbnails, encryption and the upload itself.
+//! drop: file kinds, album planning, Google Takeout and immich-go sidecars,
+//! dates from file names, Live Photo pairing, Favorites, the index of files
+//! already uploaded, content hashes, metadata, thumbnails, encryption and the
+//! upload itself.
 //! [`upload::upload_item`] takes one photo, video or Live Photo all the way.
 
 pub mod albums;
@@ -9,6 +10,7 @@ pub mod date;
 mod encrypt;
 pub mod error;
 pub mod existing;
+pub mod favorites;
 pub mod kind;
 pub mod live;
 pub mod metadata;

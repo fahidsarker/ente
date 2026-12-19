@@ -23,7 +23,8 @@ pub struct Candidate<'a> {
     pub album: usize,
     pub path: &'a Path,
     pub size: u64,
-    /// Whether a Takeout sidecar matched the file.
+    /// Whether a Takeout sidecar matched the file. immich-go writes one for
+    /// both halves, so its sidecars don't count.
     pub has_sidecar: bool,
     /// Whether the file was already uploaded on its own. Two such files don't
     /// pair, but one still pairs with a new other half.
@@ -159,6 +160,25 @@ impl<'a> SortKey<'a> {
     }
 }
 
+/// Whether two creation times, in epoch microseconds, are close enough for
+/// the halves of a Live Photo.
+pub(crate) fn close_in_time(image: i64, video: i64) -> bool {
+    image.abs_diff(video) < MAX_CREATION_SKEW_MICROS.unsigned_abs()
+}
+
+/// For a file that can be half of a Live Photo: its kind, and the names it
+/// pairs by. For a video, its name without the extension and Live Photo
+/// suffixes; for an image, each such name a video it pairs with can have.
+pub(crate) fn pairing_names(file_name: &str) -> Option<(MediaKind, Vec<&str>)> {
+    let kind = potential_kind(file_name)?;
+    let name = name_and_extension(file_name).0;
+    let names = match kind {
+        MediaKind::Image => video_names(name).collect(),
+        MediaKind::Video => vec![remove_live_photo_suffix(name, None)],
+    };
+    Some((kind, names))
+}
+
 /// The names, without Live Photo suffixes, a video that pairs with an image
 /// named `name` (without extension) can have. `pairs` decides.
 fn video_names(name: &str) -> impl Iterator<Item = &str> {
@@ -200,7 +220,7 @@ fn pairs(
     let video_time = creation_time(video).filter(|&time| time != 0);
     let same_time = image_time
         .zip(video_time)
-        .is_some_and(|(f, g)| f.abs_diff(g) < MAX_CREATION_SKEW_MICROS.unsigned_abs());
+        .is_some_and(|(f, g)| close_in_time(f, g));
     same_time || candidates[image].has_sidecar != candidates[video].has_sidecar
 }
 
@@ -469,6 +489,24 @@ mod tests {
         let mut limit = file("/a/IMG_1.mov");
         limit.size = MAX_COMPONENT_SIZE;
         assert_eq!(cluster(&[file("/a/IMG_1.jpg"), limit]), [live(0, 1)]);
+    }
+
+    #[test]
+    fn names_files_as_they_pair() {
+        let names = |file_name| pairing_names(file_name);
+        assert_eq!(
+            names("IMG_1_HVEC.mov"),
+            Some((MediaKind::Video, vec!["IMG_1"]))
+        );
+        assert_eq!(
+            names("IMG_1_3.jpg"),
+            Some((MediaKind::Image, vec!["IMG_1"]))
+        );
+        assert_eq!(
+            names("IMG_7.MP4.jpg"),
+            Some((MediaKind::Image, vec!["IMG_7.MP4", "IMG_7"]))
+        );
+        assert_eq!(names("IMG_1.dng"), None);
     }
 
     #[test]

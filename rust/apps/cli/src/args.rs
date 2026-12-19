@@ -550,10 +550,14 @@ Albums:
   Files in a folder named metadata, as in an Ente export, belong to the folder above it.
   Folders with the same name share an album. An album you own with exactly that name is used if there is one,
   unless it is hidden; otherwise a new one is created. --album NAME puts everything into one album instead.
+  In a folder written by immich-go archive, a file goes into each album its .JSON file lists, and is uploaded once;
+  files without a list go into one album named after the folder given. A file counts once for each of its albums.
 
 What is uploaded:
   Photos and videos. An image and a video that form a Live Photo are uploaded as one file.
-  Google Takeout JSON files are read for dates, locations, captions and album names.
+  Google Takeout JSON files are read for dates, locations, captions, album names and favorites.
+  immich-go JSON files are read for names, dates, locations, captions, albums, favorites and archived state;
+  files trashed in Immich are skipped. Favorites go into your Favorites, which is created if you have none.
   Hidden files and folders (names starting with a dot) and symbolic links inside folders are skipped.
   Unsupported, empty and 10 GB or larger files are skipped and listed; .txt, .html and .xmp files are ignored.
 
@@ -575,15 +579,17 @@ Exits with status 0 when every file is on Ente or was skipped as above, and 1 ot
 JSON fields: dryRun, complete, stopped, albums, files, skipped, hidden, links, failures.
 stopped is null, interrupted, sessionExpired, subscriptionExpired or storageLimitExceeded.
 Each album has id (a string; null until it is created), name, new, files and completed.
-files contains total, uploaded, addedToAlbum, alreadyUploaded, unchanged, placeholderThumbnails, failed and remaining.
-unchanged counts files skipped because an earlier run uploaded them; remaining counts files not uploaded yet.
-A Live Photo counts as one file. skipped and failures list path and reason; a skipped reason is unsupported, empty
-or tooLarge. hidden and links count what was skipped inside folders.
+files contains total, uploaded, addedToAlbum, alreadyUploaded, unchanged, placeholderThumbnails, favorited, archived,
+failed and remaining. unchanged counts files skipped because an earlier run uploaded them; remaining counts files not
+uploaded yet; favorited counts files added to Favorites; archived counts files uploaded archived.
+A Live Photo counts as one file. skipped and failures list path and reason; a skipped reason is unsupported, empty,
+tooLarge or trashed. hidden and links count what was skipped inside folders.
 
 Examples:
   ente photos upload ~/Pictures
   ente photos upload ~/Pictures/Rome ~/Pictures/Paris --dry-run
   ente photos upload ~/Downloads/IMG_0001.jpg --album Holidays
+  ente photos upload ~/immich-archive --dry-run
   ente photos upload ~/Pictures --yes --no-input --json";
 
 #[derive(Args)]

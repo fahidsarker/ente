@@ -13,7 +13,7 @@ use ente_photos::files;
 use ente_photos_upload::{
     albums,
     existing::{ExistingFiles, SharedExistingFiles},
-    upload::{Item, MediaFile, Outcome, upload_item},
+    upload::{Destination, Item, MediaFile, Outcome, upload_item},
 };
 use ente_test_support::{Museum, TestResult, account_fixture};
 
@@ -50,7 +50,11 @@ fn uploaded_files_download_unchanged() -> TestResult {
             let rome = albums::find_or_create(&session, "Rome", []).await?;
             let paris = albums::find_or_create(&session, "Paris", []).await?;
             let upload = async |item, album| {
-                upload_item(&session, &storage, item, album, &existing, None, Utc).await
+                let to = Destination {
+                    album,
+                    favorites: None,
+                };
+                upload_item(&session, &storage, item, to, &existing, None, Utc).await
             };
 
             let video: Vec<u8> = (0..9_000_000_u32)

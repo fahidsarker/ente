@@ -15,7 +15,7 @@ use tokio::sync::OwnedMutexGuard;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Match<'a> {
     /// In the album being uploaded to: nothing to do.
-    InAlbum { file_id: i64 },
+    InAlbum { file_id: i64, key: &'a Key },
     /// Only in other albums: add that file to the album instead of uploading.
     Elsewhere { file_id: i64, key: &'a Key },
     /// Not in the account.
@@ -106,6 +106,7 @@ impl ExistingFiles {
         match matches.find(|entry| entry.collection_id == collection_id) {
             Some(entry) => Match::InAlbum {
                 file_id: entry.file_id,
+                key: &entry.key,
             },
             None => Match::Elsewhere { file_id, key },
         }
@@ -197,14 +198,15 @@ mod tests {
 
     #[test]
     fn finds_files_in_the_target_album() {
-        assert_eq!(
-            index().find("a.jpg", Kind::Image, "h1", 20),
-            Match::InAlbum { file_id: 1 }
-        );
-        assert_eq!(
-            index().find("live.heic", Kind::LivePhoto, "i:v", 30),
-            Match::InAlbum { file_id: 6 }
-        );
+        let index = index();
+        let Match::InAlbum { file_id, key } = index.find("a.jpg", Kind::Image, "h1", 20) else {
+            panic!("expected a match in the album");
+        };
+        assert_eq!((file_id, key.as_bytes()), (1, &[1; 32]));
+        assert!(matches!(
+            index.find("live.heic", Kind::LivePhoto, "i:v", 30),
+            Match::InAlbum { file_id: 6, .. }
+        ));
     }
 
     #[test]
@@ -237,10 +239,10 @@ mod tests {
         let mut index = index();
         let key = Key::from_bytes([9; 32]);
         index.record(40, 9, "new.png", Kind::Image, "h9", &key);
-        assert_eq!(
+        assert!(matches!(
             index.find("new.png", Kind::Image, "h9", 40),
-            Match::InAlbum { file_id: 9 }
-        );
+            Match::InAlbum { file_id: 9, .. }
+        ));
         assert!(matches!(
             index.find("new.png", Kind::Image, "h9", 41),
             Match::Elsewhere { file_id: 9, .. }

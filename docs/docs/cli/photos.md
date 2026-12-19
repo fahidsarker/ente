@@ -87,6 +87,7 @@ The flag cannot adopt an arbitrary folder of photos; the folder must contain an 
 ente photos upload "$HOME/Pictures"
 ente photos upload "$HOME/Pictures/Rome" "$HOME/Pictures/Paris" --dry-run
 ente photos upload "$HOME/Downloads/IMG_0001.jpg" --album Holidays
+ente photos upload "$HOME/immich-archive" --dry-run
 ente photos upload "$HOME/Pictures" --yes --no-input --json
 ```
 
@@ -109,8 +110,27 @@ Uploaded 212/476 files.
 Each folder that directly holds photos or videos becomes an album with the folder's name, and a file you pass directly goes into an album named after the folder it is in. Files in a folder named `metadata`, which Ente exports use, belong to the folder above it. Folders with the same name share an album. If you own an album with exactly that name, the files go there, unless the album is hidden; otherwise the CLI creates one. `--album NAME` puts everything into one album instead.
 
 - An image and a video that form a Live Photo are uploaded as one file, and count as one.
-- Google Takeout JSON files provide dates, locations, captions and album names. Favorites are not imported.
+- Google Takeout JSON files provide dates, locations, captions and album names, and favorites go into your Favorites.
+- Folders written by [immich-go](https://github.com/simulot/immich-go)'s `archive` command are read as described below.
 - Hidden files and folders (names starting with a dot) and symbolic links inside folders are skipped and counted. Unsupported files, empty files and files of 10 GB or more are skipped and listed. `.txt`, `.html` and `.xmp` files are ignored.
+
+### immich-go archives
+
+To move an Immich library, or a Google Takeout that immich-go has sorted, write it to a folder with `immich-go archive from-immich --write-to-folder ~/immich-archive …` (or `from-google-photos`), then upload that folder:
+
+```sh
+ente photos upload "$HOME/immich-archive" --dry-run
+```
+
+The CLI reads the `.JSON` file immich-go writes next to each photo and video:
+
+- The file gets its original name, so `IMG_1~1.jpg`, which immich-go renamed to avoid a clash, is uploaded as `IMG_1.jpg`.
+- Its date, location and caption come from the JSON, ahead of those in the file.
+- A file goes into each album the JSON lists, and is uploaded once. A Live Photo's video goes wherever its photo goes. Files without an album list go into one album named after the folder you gave, here `immich-archive`, instead of one album per month folder. `--album NAME` still puts everything into one album.
+- Favorites go into your Favorites, which the CLI creates if you have none. Archived files are uploaded archived. Files already on Ente keep their state.
+- Files trashed in Immich are skipped and listed as `trashed in Immich`.
+
+Archives that immich-go makes from Immich don't record which albums a file is in, so their files go into the album named after the folder, or the one you give with `--album`. Archives it makes from Google Takeout do. A file in several albums counts once for each album in the plan and the totals.
 
 Press Ctrl-C to stop once the files being uploaded are done, or twice to stop right away. The next run continues where it left off: files uploaded from this device that have not changed since and are still in the album are skipped without being read. A file that is already in the album, with the same name, type and contents, is not uploaded again, whichever device or app it came from. If only another of your albums has it, the CLI adds that file to the album instead of uploading a copy. It does not look in hidden albums. Only one upload runs at a time for each account in a CLI home.
 
@@ -123,8 +143,8 @@ With `--json`, `upload` returns one object:
 - `dryRun`, and `complete`, which is `true` when nothing failed and nothing is left to upload.
 - `stopped`: `null`, or why the run stopped early: `interrupted`, `sessionExpired`, `subscriptionExpired` or `storageLimitExceeded`.
 - `albums`: `id` (`null` until the album is created), `name`, `new`, `files` and `completed`.
-- `files`: the counts `total`, `uploaded`, `addedToAlbum`, `alreadyUploaded`, `unchanged`, `placeholderThumbnails`, `failed` and `remaining`. `unchanged` counts files skipped because an earlier run uploaded them, and `remaining` files not uploaded yet.
-- `skipped`: `path` and `reason` (`unsupported`, `empty` or `tooLarge`).
+- `files`: the counts `total`, `uploaded`, `addedToAlbum`, `alreadyUploaded`, `unchanged`, `placeholderThumbnails`, `favorited`, `archived`, `failed` and `remaining`. `unchanged` counts files skipped because an earlier run uploaded them, `remaining` files not uploaded yet, `favorited` files added to Favorites and `archived` files uploaded archived.
+- `skipped`: `path` and `reason` (`unsupported`, `empty`, `tooLarge` or `trashed`).
 - `failures`: `path` and `reason`.
 - `hidden` and `links`: how many hidden files and folders and symbolic links inside folders were skipped.
 

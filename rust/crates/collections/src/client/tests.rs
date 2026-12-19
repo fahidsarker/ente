@@ -467,6 +467,28 @@ async fn create_album_rejects_a_foreign_or_invalid_response() -> Result<()> {
 }
 
 #[tokio::test]
+async fn create_collection_sends_and_checks_its_type() -> Result<()> {
+    let mut server = Server::new_async().await;
+    let session = test_session(server.url())?;
+    for (answered, accepted) in [("favorites", true), ("album", false)] {
+        let mut created = minimal_collection_json(78, 1, 500);
+        created["type"] = json!(answered);
+        let mock = server
+            .mock("POST", "/collections")
+            .match_body(Matcher::PartialJson(json!({"type": "favorites"})))
+            .with_body(json!({"collection": created}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let result = create_collection(&session, "Favorites", "favorites").await;
+        assert_eq!(result.is_ok(), accepted, "{answered}");
+        mock.assert_async().await;
+        mock.remove_async().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn add_files_wraps_each_key_with_the_album_key_in_batches() -> Result<()> {
     let mut server = Server::new_async().await;
     let session = test_session(server.url())?;

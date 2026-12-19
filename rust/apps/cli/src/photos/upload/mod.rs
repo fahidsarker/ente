@@ -26,11 +26,13 @@ use ente_photos_upload::{
     albums::{self, TargetAlbum},
     error::{Error, Fatal},
     existing::{ExistingFiles, SharedExistingFiles},
+    favorites::{self, Favorites},
     kind::MediaKind,
     live::{Candidate, Cluster, cluster_live_photos},
     owning_folder,
     plan::{Mapping, plan_albums},
-    upload::{Item, MediaFile, Outcome, upload_item},
+    takeout::SidecarSource,
+    upload::{Destination, Item, MediaFile, Outcome, upload_item},
     video::VideoTools,
 };
 use tokio::{sync::watch, task::JoinSet};
@@ -149,6 +151,8 @@ pub async fn run(
         Some(name) => Mapping::Single(name),
         None => Mapping::Folders {
             album_names: &scan.album_names,
+            sidecars: &scan.sidecars,
+            archives: &scan.archives,
         },
     };
     let planned = plan_albums(scan.files, mapping);
@@ -165,7 +169,15 @@ pub async fn run(
         .iter()
         .map(|album| albums::find(&album.name, &collections, session.user_id).map(|c| c.id))
         .collect();
-    let (existing, members) = index_files(&replica, &collections, &targets, session.user_id)?;
+    let favorites_album = favorites::find(&collections, session.user_id);
+    let favorites_id = favorites_album.map(|album| album.id);
+    let indexed: Vec<Option<i64>> = targets.iter().copied().chain([favorites_id]).collect();
+    let (existing, members) = index_files(&replica, &collections, &indexed, session.user_id)?;
+    let favorite_files = members
+        .keys()
+        .filter(|(album, _)| Some(*album) == favorites_id)
+        .map(|&(_, file)| file);
+    let favorites = Arc::new(Favorites::new(favorites_album, favorite_files));
 
     let mut view = UploadView {
         dry_run: args.dry_run,
@@ -177,6 +189,8 @@ pub async fn run(
         hidden: scan.hidden,
         links: scan.links,
         failures: scan.failures,
+        to_favorite: 0,
+        to_archive: 0,
     };
     let mut files = Vec::new();
     for (index, (album, target)) in planned.into_iter().zip(&targets).enumerate() {
@@ -219,6 +233,14 @@ pub async fn run(
     for upload in &pending {
         view.albums[upload.album].files += 1;
     }
+    // A file planned for several albums is uploaded once.
+    let unique = |wanted: fn(&Item) -> bool| {
+        let paths = pending.iter().filter(|upload| wanted(&upload.item));
+        let paths: HashSet<_> = paths.map(|upload| &upload.item.main().path).collect();
+        paths.len()
+    };
+    view.to_favorite = unique(Item::favorited);
+    view.to_archive = unique(Item::archived);
     view.files.unchanged = view.albums.iter().map(|album| album.completed).sum();
     view.files.remaining = pending.len();
     view.files.total = view.files.unchanged + pending.len();
@@ -247,12 +269,14 @@ pub async fn run(
             session: Arc::new(session),
             storage: Arc::new(Http::for_uploads()?),
             existing: Arc::new(SharedExistingFiles::new(existing)),
+            favorites: favorites.clone(),
             tools,
             installed,
             collections,
             jobs: args.jobs.get(),
         };
         stopped = uploader.run(pending, &mut db, &mut view).await?;
+        view.files.favorited = favorites.added();
     }
 
     view.stopped = stopped.map(Stop::name);
@@ -410,7 +434,11 @@ fn pair(
             album: planned.album,
             path: &planned.file.path,
             size: planned.file.size,
-            has_sidecar: media.sidecar.is_some(),
+            // immich-go, unlike Takeout, writes a sidecar for both halves.
+            has_sidecar: media
+                .sidecar
+                .as_ref()
+                .is_some_and(|sidecar| sidecar.source == SidecarSource::Takeout),
             uploaded_alone: planned.uploaded_alone,
         })
         .collect();
@@ -522,6 +550,7 @@ struct Uploader {
     session: Arc<Session>,
     storage: Arc<Http>,
     existing: Arc<SharedExistingFiles>,
+    favorites: Arc<Favorites>,
     tools: Option<Arc<dyn VideoTools>>,
     /// What `tools` runs, to stop it when the command is stopped right away.
     installed: Arc<InstalledTools>,
@@ -630,16 +659,21 @@ impl Uploader {
     fn start(&self, uploads: &mut JoinSet<Finished>, upload: Pending, album: Arc<TargetAlbum>) {
         let (session, storage) = (self.session.clone(), self.storage.clone());
         let (existing, tools) = (self.existing.clone(), self.tools.clone());
+        let favorites = self.favorites.clone();
         uploads.spawn(async move {
             let item = upload.item.clone();
-            let outcome =
-                upload_item(&session, &storage, item, &album, &existing, tools, Local).await;
+            let to = Destination {
+                album: &album,
+                favorites: Some(&favorites),
+            };
+            let outcome = upload_item(&session, &storage, item, to, &existing, tools, Local).await;
             (upload, album.id, outcome)
         });
     }
 }
 
-/// Counts what became of `upload`, and records it when it's in the album.
+/// Counts what became of `upload`, and records it when it's in the album, and
+/// in Favorites if it's a favourite.
 fn settle(
     db: &mut Db,
     view: &mut UploadView,
@@ -649,14 +683,17 @@ fn settle(
     progress: &mut Progress,
 ) {
     let files = &mut view.files;
+    let archived = usize::from(upload.item.archived());
     let file_id = match outcome {
         Outcome::Uploaded { file_id } => {
             files.uploaded += 1;
+            files.archived += archived;
             file_id
         }
         Outcome::UploadedWithStaticThumbnail { file_id } => {
             files.uploaded += 1;
             files.placeholder_thumbnails += 1;
+            files.archived += archived;
             file_id
         }
         Outcome::AlreadyUploaded { file_id } => {
@@ -679,6 +716,12 @@ fn settle(
         }
         Outcome::Failed(error) => {
             return fail(view, upload, format!("{:#}", anyhow::Error::from(error)));
+        }
+        // Not recorded, so the next run tries again.
+        Outcome::NotAddedToFavorites { error, .. } => {
+            let error = anyhow::Error::from(error);
+            let reason = format!("uploaded, but could not be added to Favorites: {error:#}");
+            return fail(view, upload, reason);
         }
     };
     files.remaining -= 1;
@@ -850,6 +893,39 @@ mod tests {
     }
 
     #[test]
+    fn immich_go_halves_need_close_dates_to_pair() {
+        const DAY: i64 = 24 * 60 * 60 * 1_000_000;
+        let planned = |path: &str, kind| Planned {
+            album: 0,
+            file: found(path, kind),
+            uploaded_alone: false,
+        };
+        for (source, video_time, pairs) in [
+            (SidecarSource::ImmichGo, 2 * DAY, false),
+            (SidecarSource::ImmichGo, DAY / 2, true),
+            // Takeout leaves out the video's sidecar, so its date is unknown.
+            (SidecarSource::Takeout, 2 * DAY, true),
+        ] {
+            let mut sidecars = Sidecars::new();
+            let sidecar = |creation_time| Sidecar {
+                source,
+                creation_time: Some(creation_time),
+                ..Sidecar::default()
+            };
+            sidecars.insert(Path::new("/a/IMG_1.heic.JSON"), sidecar(DAY));
+            if source == SidecarSource::ImmichGo {
+                sidecars.insert(Path::new("/a/IMG_1.mov.JSON"), sidecar(video_time));
+            }
+            let files = vec![
+                planned("/a/IMG_1.heic", MediaKind::Image),
+                planned("/a/IMG_1.mov", MediaKind::Video),
+            ];
+            let (_, pending) = pair(files, &sidecars, None, NonZeroUsize::MIN);
+            assert_eq!(pending.len() == 1, pairs, "{source:?} {video_time}");
+        }
+    }
+
+    #[test]
     fn files_that_cannot_be_opened_are_reported_before_the_upload() {
         let folder = tempfile::tempdir().unwrap();
         let path = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
@@ -920,6 +996,7 @@ mod tests {
             session: Arc::new(Session::new(config, USER, key(), key(), secret, None).unwrap()),
             storage: Arc::new(Http::for_uploads().unwrap()),
             existing: Arc::new(SharedExistingFiles::new(ExistingFiles::new(USER))),
+            favorites: Arc::new(Favorites::new(None, [])),
             tools: None,
             installed: Arc::default(),
             collections: Vec::new(),
@@ -947,6 +1024,8 @@ mod tests {
             hidden: 0,
             links: 0,
             failures: Vec::new(),
+            to_favorite: 0,
+            to_archive: 0,
         };
         let files = pending.iter().map(|u| u.files[0].path.clone()).collect();
         let mut db = database();

@@ -209,9 +209,14 @@ pub struct CreatedAlbum {
 }
 
 pub async fn create_album(session: &Session, name: &str) -> Result<CreatedAlbum> {
+    create_collection(session, name, "album").await
+}
+
+/// Creates a collection of type `kind`, such as `album` or `favorites`.
+pub async fn create_collection(session: &Session, name: &str, kind: &str) -> Result<CreatedAlbum> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct Request {
+    struct Request<'a> {
         encrypted_key: String,
         key_decryption_nonce: String,
         kek_encrypted_key: String,
@@ -219,7 +224,7 @@ pub async fn create_album(session: &Session, name: &str) -> Result<CreatedAlbum>
         encrypted_name: String,
         name_decryption_nonce: String,
         #[serde(rename = "type")]
-        kind: &'static str,
+        kind: &'a str,
         attributes: Attributes,
     }
     #[derive(Serialize)]
@@ -248,7 +253,7 @@ pub async fn create_album(session: &Session, name: &str) -> Result<CreatedAlbum>
             kek_key_decryption_nonce,
             encrypted_name: b64::encode(&name.encrypted_data),
             name_decryption_nonce: b64::encode(name.nonce.as_bytes()),
-            kind: "album",
+            kind,
             attributes: Attributes { version: 1 },
         })
         .send()
@@ -262,6 +267,12 @@ pub async fn create_album(session: &Session, name: &str) -> Result<CreatedAlbum>
         return Err(Error::InvalidCollection {
             id: collection.id,
             reason: "created album has an invalid identity",
+        });
+    }
+    if collection.kind != kind {
+        return Err(Error::InvalidCollection {
+            id: collection.id,
+            reason: "created collection has another type",
         });
     }
     Ok(CreatedAlbum { collection, key })

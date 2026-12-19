@@ -107,6 +107,11 @@ fn albums(home: &TestHome) -> BTreeMap<String, String> {
     by_name
 }
 
+fn album_set(file: &Value) -> HashSet<String> {
+    let ids = file["albumIds"].as_array().unwrap().iter();
+    ids.map(|id| id.as_str().unwrap().to_owned()).collect()
+}
+
 fn download(home: &TestHome, file: &Value) -> Vec<u8> {
     let folder = tempfile::tempdir().unwrap();
     let output = folder.path().join("original");
@@ -137,6 +142,7 @@ fn uploaded_folders_become_albums_and_are_not_uploaded_twice() -> TestResult {
             write(&root, "2020/Rome/a.jpg", &photo("a"));
             write(&root, "2020/Rome/a.jpg.json", SIDECAR);
             write(&root, "2021/Rome/b.jpg", &photo("b"));
+            write(&root, "2021/Rome/b.jpg.json", br#"{"favorited": true}"#);
             write(&root, "Takeout/metadata.json", br#"{"title": "Summer"}"#);
             write(&root, "Takeout/IMG_1.heic", b"live image");
             write(&root, "Takeout/IMG_1.heic.json", SIDECAR);
@@ -175,7 +181,7 @@ fn uploaded_folders_become_albums_and_are_not_uploaded_twice() -> TestResult {
             assert_eq!(
                 counts(&result),
                 // The clip, and the image of the Live Photo that isn't one.
-                json!({"total": 5, "uploaded": 5, "placeholderThumbnails": 2})
+                json!({"total": 5, "uploaded": 5, "placeholderThumbnails": 2, "favorited": 1})
             );
             assert_eq!(result["hidden"], 2);
             assert_eq!(result["skipped"].as_array().unwrap().len(), 2);
@@ -183,7 +189,7 @@ fn uploaded_folders_become_albums_and_are_not_uploaded_twice() -> TestResult {
 
             let album_ids = albums(&home);
             let names: Vec<_> = album_ids.keys().map(String::as_str).collect();
-            assert_eq!(names, ["Clips", "Library", "Rome", "Summer"]);
+            assert_eq!(names, ["Clips", "Favorites", "Library", "Rome", "Summer"]);
             for album in result["albums"].as_array().unwrap() {
                 assert_eq!(album["id"], album_ids[album["name"].as_str().unwrap()]);
                 assert_eq!(album["new"], true);
@@ -198,9 +204,17 @@ fn uploaded_folders_become_albums_and_are_not_uploaded_twice() -> TestResult {
             ] {
                 let file = &uploaded[name];
                 assert_eq!(file["type"], kind, "{name}");
-                assert_eq!(file["albumIds"], json!([album_ids[album]]), "{name}");
                 assert!(download(&home, file) == contents, "{name}");
+                if name == "b.jpg" {
+                    continue;
+                }
+                assert_eq!(file["albumIds"], json!([album_ids[album]]), "{name}");
             }
+            // Its Takeout sidecar says it's a favourite.
+            assert_eq!(
+                album_set(&uploaded["b.jpg"]),
+                HashSet::from([album_ids["Rome"].clone(), album_ids["Favorites"].clone()])
+            );
             let live = &uploaded["IMG_1.heic"];
             assert_eq!(live["type"], "livephoto");
             assert_eq!(live["albumIds"], json!([album_ids["Summer"]]));
@@ -237,12 +251,7 @@ fn uploaded_folders_become_albums_and_are_not_uploaded_twice() -> TestResult {
             let added = files(&home);
             assert_eq!(added.len(), 5);
             assert_eq!(added["root.jpg"]["id"], uploaded["root.jpg"]["id"]);
-            let root_albums: HashSet<_> = added["root.jpg"]["albumIds"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|id| id.as_str().unwrap().to_owned())
-                .collect();
+            let root_albums = album_set(&added["root.jpg"]);
             let album_ids = albums(&home);
             assert_eq!(
                 root_albums,
@@ -575,6 +584,166 @@ fn uploads_ask_for_confirmation_in_a_terminal() -> TestResult {
             assert_eq!(albums(&home).len(), uploaded, "{answer}");
             assert_eq!(files(&home).len(), uploaded, "{answer}");
         }
+        Ok(())
+    })
+}
+
+/// An immich-go sidecar as `immich-go archive` writes it: indented by two
+/// spaces, `software` first, empty fields left out.
+fn immich_go(fields: Value) -> Vec<u8> {
+    let mut sidecar = serde_json::Map::new();
+    sidecar.insert(
+        "software".into(),
+        json!("immich-go version:0.27.0,  commit:5a3f0c1, date:2025-06-01T10:00:00Z"),
+    );
+    sidecar.extend(fields.as_object().unwrap().clone());
+    serde_json::to_vec_pretty(&sidecar).unwrap()
+}
+
+#[test]
+fn immich_go_archives_keep_names_albums_favorites_and_archive() -> TestResult {
+    Museum::run_async(|origin| async move {
+        let (account, home) = log_in(&origin).await?;
+        let no_tools = tempfile::tempdir()?;
+        let no_tools = no_tools.path();
+        let folder = tempfile::tempdir()?;
+        let root = folder.path().join("immich-archive");
+        let taken = "2023-10-01T14:34:56.123+02:00";
+        write(&root, "2023/2023-10/IMG_1.jpg", &photo("1"));
+        write(
+            &root,
+            "2023/2023-10/IMG_1.jpg.JSON",
+            &immich_go(json!({
+                "fileName": "IMG_1.jpg",
+                "latitude": 41.9,
+                "longitude": 12.5,
+                "dateTaken": taken,
+                "description": "Forum",
+                "albums": [
+                    {"title": "Rome", "description": "Trip", "latitude": 41.9, "longitude": 12.5},
+                    {"title": "Best"}
+                ],
+                "rating": 5,
+                "favorited": true
+            })),
+        );
+        write(&root, "2023/2023-10/IMG_1.jpg.XMP", b"<x:xmpmeta/>");
+        write(&root, "2023/2023-10/IMG_1~1.jpg", &photo("1~1"));
+        write(
+            &root,
+            "2023/2023-10/IMG_1~1.jpg.JSON",
+            &immich_go(json!({"fileName": "IMG_1.jpg", "dateTaken": taken, "archived": true})),
+        );
+        write(&root, "2023/2023-10/IMG_2.heic", b"live image");
+        write(
+            &root,
+            "2023/2023-10/IMG_2.heic.JSON",
+            &immich_go(json!({
+                "fileName": "IMG_2.heic", "dateTaken": taken, "albums": [{"title": "Rome"}]
+            })),
+        );
+        write(&root, "2023/2023-10/IMG_2.mov", b"live video");
+        write(
+            &root,
+            "2023/2023-10/IMG_2.mov.JSON",
+            &immich_go(json!({"fileName": "IMG_2.mov", "dateTaken": taken})),
+        );
+        write(&root, "2023/2023-11/gone.jpg", &photo("gone"));
+        write(
+            &root,
+            "2023/2023-11/gone.jpg.JSON",
+            &immich_go(json!({"fileName": "gone.jpg", "dateTaken": taken, "trashed": true})),
+        );
+        write(&root, "no-date/plain.jpg", &photo("plain"));
+        write(
+            &root,
+            "no-date/plain.jpg.JSON",
+            &immich_go(json!({"fileName": "plain.jpg"})),
+        );
+        let path = root.to_str().unwrap();
+        let listed = |home: &TestHome| -> Vec<Value> {
+            let files = home.json(&["photos", "file", "list"]);
+            files.as_array().unwrap().clone()
+        };
+        let favorites = |home: &TestHome| {
+            let albums = home.json(&["photos", "album", "list"]);
+            let albums = albums.as_array().unwrap().iter();
+            let favorites = albums.filter(|album| album["type"] == "favorites");
+            favorites.cloned().collect::<Vec<_>>()
+        };
+
+        let mut command = upload_command(&home, no_tools, &[path, "--dry-run", "--no-input"]);
+        let plan = String::from_utf8(success(command.output()?).stderr)?;
+        for expected in [
+            "gone.jpg: trashed in Immich.",
+            "1 file trashed in Immich (skipped).",
+            "1 file to add to Favorites.",
+            "1 file to upload as archived.",
+        ] {
+            assert!(plan.contains(expected), "{expected}: {plan}");
+        }
+        assert!(albums(&home).is_empty());
+
+        let result = upload(&home, no_tools, &[path]);
+        assert_eq!(result["complete"], true);
+        assert_eq!(
+            counts(&result),
+            json!({
+                "total": 5, "uploaded": 4, "addedToAlbum": 1, "placeholderThumbnails": 1,
+                "favorited": 1, "archived": 1
+            })
+        );
+        assert_eq!(
+            result["skipped"],
+            json!([{"path": fs::canonicalize(&root)?.join("2023/2023-11/gone.jpg"), "reason": "trashed"}])
+        );
+        let album_ids = albums(&home);
+        let names: Vec<_> = album_ids.keys().map(String::as_str).collect();
+        assert_eq!(names, ["Best", "Favorites", "Rome", "immich-archive"]);
+        let ids = |names: &[&str]| -> HashSet<String> {
+            names.iter().map(|name| album_ids[*name].clone()).collect()
+        };
+
+        let files = listed(&home);
+        assert_eq!(files.len(), 4);
+        let find = |name: &str, archived: bool| {
+            files
+                .iter()
+                .find(|file| file["name"] == name && (file["visibility"] == "archived") == archived)
+                .unwrap_or_else(|| panic!("{name} {archived}"))
+        };
+        let favorite = find("IMG_1.jpg", false);
+        assert_eq!(album_set(favorite), ids(&["Rome", "Best", "Favorites"]));
+        assert_eq!(favorite["createdAt"], "2023-10-01T12:34:56.123000Z");
+        assert_eq!(favorite["caption"], "Forum");
+        assert_eq!(
+            favorite["location"],
+            json!({"latitude": 41.9, "longitude": 12.5})
+        );
+        assert!(download(&home, favorite) == photo("1"));
+        let renamed = find("IMG_1.jpg", true);
+        assert_eq!(album_set(renamed), ids(&["immich-archive"]));
+        assert!(download(&home, renamed) == photo("1~1"));
+        let live = find("IMG_2.heic", false);
+        assert_eq!(live["type"], "livephoto");
+        assert_eq!(album_set(live), ids(&["Rome"]));
+        assert_eq!(
+            album_set(find("plain.jpg", false)),
+            ids(&["immich-archive"])
+        );
+
+        // The next run finds nothing to do.
+        let result = upload(&home, no_tools, &[path]);
+        assert_eq!(counts(&result), json!({"total": 5, "unchanged": 5}));
+        assert_eq!(favorites(&home).len(), 1);
+
+        // Another computer finds everything, already a favourite.
+        let other = log_in_again(&origin, &account);
+        let result = upload(&other, no_tools, &[path]);
+        assert_eq!(result["complete"], true);
+        assert_eq!(counts(&result), json!({"total": 5, "alreadyUploaded": 5}));
+        assert_eq!(favorites(&other).len(), 1);
+        assert_eq!(listed(&other).len(), 4);
         Ok(())
     })
 }

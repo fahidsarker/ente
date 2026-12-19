@@ -22,9 +22,10 @@ use crate::{
     encrypt::{EncryptingReader, read_unchanged},
     error::{Error, Fatal, blocking},
     existing::{Match, SharedExistingFiles},
+    favorites::Favorites,
     kind::{Classification, MediaKind, classify},
     live::MAX_COMPONENT_SIZE,
-    metadata::{self, Assembled, FileType, PublicMagicMetadata, Source},
+    metadata::{self, Assembled, FileType, Source},
     object::{self, UploadedObject},
     takeout::Sidecar,
     thumbnail::{self, Thumbnail},
@@ -34,7 +35,10 @@ use crate::{
 /// Files this large or larger aren't uploaded.
 pub const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024 * 1024;
 
-/// A file on disk with its Takeout sidecar.
+/// The private magic metadata `visibility` of an archived file.
+const ARCHIVED: u8 = 1;
+
+/// A file on disk with its Takeout or immich-go sidecar.
 #[derive(Clone, Debug)]
 pub struct MediaFile {
     pub path: PathBuf,
@@ -42,6 +46,14 @@ pub struct MediaFile {
 }
 
 impl MediaFile {
+    /// The file's name on Ente: the sidecar's, else the name on disk.
+    pub fn title(&self) -> Result<&str, Error> {
+        match self.sidecar.as_ref().and_then(|s| s.title.as_deref()) {
+            Some(title) => Ok(title),
+            None => file_name(&self.path),
+        }
+    }
+
     /// When the photo or video was taken, in epoch microseconds, for pairing
     /// Live Photos: the sidecar's time, then the embedded one (with dates
     /// without an offset read in `zone`).
@@ -106,9 +118,24 @@ pub enum Outcome {
     /// Something on the network hides object storage's response headers.
     Blocked,
     Failed(Error),
+    /// The file is in the album, but adding it to Favorites failed.
+    NotAddedToFavorites {
+        file_id: i64,
+        error: Error,
+    },
 }
 
-/// Uploads `item` to `album`, unless the account already has it.
+/// Where an item goes.
+#[derive(Clone, Copy)]
+pub struct Destination<'a> {
+    pub album: &'a TargetAlbum,
+    /// Where favourites go too.
+    pub favorites: Option<&'a Favorites>,
+}
+
+/// Uploads `item` to the album, unless the account already has it. A new
+/// file whose sidecar says archived is uploaded archived. Once the file is in
+/// the album, it's added to Favorites if its sidecar says favourited.
 ///
 /// `storage` comes from [`Http::for_uploads`]. Files uploaded or added are
 /// recorded in `existing`. Dates without an offset are read in `zone`. Without
@@ -117,7 +144,7 @@ pub async fn upload_item<Tz>(
     session: &Session,
     storage: &Http,
     item: Item,
-    album: &TargetAlbum,
+    to: Destination<'_>,
     existing: &SharedExistingFiles,
     tools: Option<Arc<dyn VideoTools>>,
     zone: Tz,
@@ -125,13 +152,37 @@ pub async fn upload_item<Tz>(
 where
     Tz: TimeZone + Send + 'static,
 {
-    match try_upload_item(session, storage, item, album, existing, tools, zone).await {
+    let favorites = to.favorites.filter(|_| item.favorited());
+    let upload = try_upload_item(session, storage, item, to.album, existing, tools, zone);
+    let (outcome, file) = match upload.await {
+        Ok(Done::Skipped(outcome)) => return Ok(outcome),
+        Ok(Done::InAlbum(outcome, file_id, key)) => (outcome, Some((file_id, key))),
+        Err(error) => (Err(error), None),
+    };
+    let outcome = match (favorites, file) {
+        (Some(favorites), Some((file_id, key))) => {
+            match favorites.add(session, file_id, &key).await {
+                Ok(()) => outcome,
+                Err(Error::Fatal(fatal)) => Err(fatal.into()),
+                Err(error) => Ok(Outcome::NotAddedToFavorites { file_id, error }),
+            }
+        }
+        _ => outcome,
+    };
+    match outcome {
         Ok(outcome) => Ok(outcome),
         Err(Error::Fatal(fatal)) => Err(fatal),
         Err(Error::LargerThanAvailableStorage) => Ok(Outcome::LargerThanAvailableStorage),
         Err(Error::MissingETag) => Ok(Outcome::Blocked),
         Err(error) => Ok(Outcome::Failed(error)),
     }
+}
+
+/// How [`try_upload_item`] ended.
+enum Done {
+    /// With the file, and its key, in the album.
+    InAlbum(Result<Outcome, Error>, i64, Key),
+    Skipped(Outcome),
 }
 
 async fn try_upload_item<Tz>(
@@ -142,13 +193,13 @@ async fn try_upload_item<Tz>(
     existing: &SharedExistingFiles,
     tools: Option<Arc<dyn VideoTools>>,
     zone: Tz,
-) -> Result<Outcome, Error>
+) -> Result<Done, Error>
 where
     Tz: TimeZone + Send + 'static,
 {
-    let title = file_name(&item.main().path)?.to_owned();
+    let title = item.main().title()?.to_owned();
     let Some(file_type) = item.file_type()? else {
-        return Ok(Outcome::Unsupported);
+        return Ok(Done::Skipped(Outcome::Unsupported));
     };
 
     let (item, details) = blocking(move || {
@@ -157,8 +208,8 @@ where
     })
     .await?;
     match details.size() {
-        0 => return Ok(Outcome::ZeroSize),
-        MAX_FILE_SIZE.. => return Ok(Outcome::TooLarge),
+        0 => return Ok(Done::Skipped(Outcome::ZeroSize)),
+        MAX_FILE_SIZE.. => return Ok(Done::Skipped(Outcome::TooLarge)),
         _ => {}
     }
 
@@ -171,17 +222,29 @@ where
     let kind = file_type.kind();
     // Held until the file is recorded.
     let _claim = existing.claim(&hash).await;
-    let elsewhere = match existing.lock().find(&title, kind, &hash, album.id) {
-        Match::InAlbum { file_id } => return Ok(Outcome::AlreadyUploaded { file_id }),
-        Match::Elsewhere { file_id, key } => Some((file_id, Key::from_bytes(*key.as_bytes()))),
+    let copy = |key: &Key| Key::from_bytes(*key.as_bytes());
+    let found = match existing.lock().find(&title, kind, &hash, album.id) {
+        Match::InAlbum { file_id, key } => Some((file_id, copy(key), true)),
+        Match::Elsewhere { file_id, key } => Some((file_id, copy(key), false)),
         Match::New => None,
     };
-    if let Some((file_id, key)) = elsewhere {
+    if let Some((file_id, key, in_album)) = found {
+        if in_album {
+            return Ok(Done::InAlbum(
+                Ok(Outcome::AlreadyUploaded { file_id }),
+                file_id,
+                key,
+            ));
+        }
         add_to_album(session, album, file_id, &key).await?;
         existing
             .lock()
             .record(album.id, file_id, &title, kind, &hash, &key);
-        return Ok(Outcome::AddedToAlbum { file_id });
+        return Ok(Done::InAlbum(
+            Ok(Outcome::AddedToAlbum { file_id }),
+            file_id,
+            key,
+        ));
     }
 
     let (key, prepared) = blocking(move || {
@@ -195,14 +258,15 @@ where
     existing
         .lock()
         .record(album.id, file_id, &title, kind, &hash, &key);
-    Ok(if is_static {
+    let outcome = if is_static {
         Outcome::UploadedWithStaticThumbnail { file_id }
     } else {
         Outcome::Uploaded { file_id }
-    })
+    };
+    Ok(Done::InAlbum(Ok(outcome), file_id, key))
 }
 
-async fn add_to_album(
+pub(crate) async fn add_to_album(
     session: &Session,
     album: &TargetAlbum,
     file_id: i64,
@@ -222,11 +286,22 @@ async fn add_to_album(
 
 impl Item {
     /// The file that names the item: a Live Photo goes by its image.
-    fn main(&self) -> &MediaFile {
+    pub fn main(&self) -> &MediaFile {
         match self {
             Self::File(file) => file,
             Self::LivePhoto { image, .. } => image,
         }
+    }
+
+    /// Whether its sidecar says it's a favourite.
+    pub fn favorited(&self) -> bool {
+        self.main().sidecar.as_ref().is_some_and(|s| s.favorited)
+    }
+
+    /// Whether its sidecar says it's archived, so that it's uploaded
+    /// archived.
+    pub fn archived(&self) -> bool {
+        self.main().sidecar.as_ref().is_some_and(|s| s.archived)
     }
 
     fn file_type(&self) -> Result<Option<FileType>, Error> {
@@ -325,6 +400,7 @@ struct Prepared {
     assembled: Assembled,
     thumbnail: Thumbnail,
     content: EncryptingReader<Box<dyn Read + Send>>,
+    archived: bool,
 }
 
 impl Prepared {
@@ -337,7 +413,7 @@ impl Prepared {
         key: &Key,
     ) -> Result<Self, Error> {
         let main = item.main();
-        let title = file_name(&main.path)?;
+        let title = main.title()?;
         let is_video = item.file_type()? == Some(FileType::Video);
         let (embedded, duration, thumbnail) = if is_video {
             let info = tools
@@ -375,7 +451,7 @@ impl Prepared {
                 let zip = ente_live_photo::encode(
                     title,
                     &read(image, details.main_size, &hashes.main)?,
-                    file_name(&video.path)?,
+                    video.title()?,
                     &read(video, details.video_size, &video_hash)?,
                 )?;
                 assembled = assembled.into_live_photo(&video_hash);
@@ -392,6 +468,7 @@ impl Prepared {
             assembled,
             thumbnail,
             content,
+            archived: item.archived(),
         })
     }
 }
@@ -415,6 +492,8 @@ async fn upload_prepared(
         file: Object,
         thumbnail: Object,
         metadata: Metadata,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        magic_metadata: Option<MagicMetadata>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub_magic_metadata: Option<MagicMetadata>,
     }
@@ -449,8 +528,11 @@ async fn upload_prepared(
         assembled,
         thumbnail,
         content,
+        archived,
     } = prepared;
     let metadata = blob::encrypt_json(&assembled.metadata, key)?;
+    let private = archived.then(|| serde_json::json!({ "visibility": ARCHIVED }));
+    let magic_metadata = MagicMetadata::new(&private, key)?;
     let pub_magic_metadata = MagicMetadata::new(&assembled.public, key)?;
     let thumbnail = blob::encrypt(&thumbnail.jpeg, key)?;
     let wrapped_key = secretbox::encrypt(key.as_bytes(), &album.key);
@@ -469,6 +551,7 @@ async fn upload_prepared(
             encrypted_data: b64::encode(&metadata.encrypted_data),
             decryption_header: b64::encode(metadata.decryption_header.as_bytes()),
         },
+        magic_metadata,
         pub_magic_metadata,
     };
     // Safe to repeat: the server answers the same objects with the same file.
@@ -488,9 +571,9 @@ struct MagicMetadata {
 }
 
 impl MagicMetadata {
-    /// `None` when there's nothing in `public`.
-    fn new(public: &PublicMagicMetadata, key: &Key) -> Result<Option<Self>, Error> {
-        let fields = serde_json::to_value(public)?;
+    /// `None` when `fields` serialize to nothing.
+    fn new(fields: &impl Serialize, key: &Key) -> Result<Option<Self>, Error> {
+        let fields = serde_json::to_value(fields)?;
         let count = fields.as_object().map_or(0, serde_json::Map::len);
         if count == 0 {
             return Ok(None);
@@ -530,6 +613,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     const ALBUM: i64 = 5;
+    const FAVORITES: i64 = 6;
 
     struct Fixture {
         server: ServerGuard,
@@ -537,6 +621,7 @@ mod tests {
         storage: Http,
         album: TargetAlbum,
         existing: SharedExistingFiles,
+        favorites: Favorites,
         folder: tempfile::TempDir,
         /// Bodies of the uploaded objects, by path.
         objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -555,6 +640,20 @@ mod tests {
                     key: Key::generate(),
                 },
                 existing: SharedExistingFiles::new(ExistingFiles::new(USER)),
+                favorites: Favorites::new(
+                    Some(&ente_photos::collections::Collection {
+                        id: FAVORITES,
+                        key: Key::from_bytes([6; 32]),
+                        name: "Favorites".into(),
+                        kind: ente_photos::collections::Kind::Favorites,
+                        visibility: ente_photos::collections::Visibility::Visible,
+                        owner_id: USER,
+                        has_sharees: false,
+                        has_public_link: false,
+                        updated_at_micros: 0,
+                    }),
+                    [],
+                ),
                 folder: tempfile::tempdir()?,
                 objects: Arc::default(),
                 files: Arc::default(),
@@ -571,11 +670,15 @@ mod tests {
         }
 
         async fn upload(&self, item: Item) -> Result<Outcome, Fatal> {
+            let to = Destination {
+                album: &self.album,
+                favorites: Some(&self.favorites),
+            };
             let upload = upload_item(
                 &self.session,
                 &self.storage,
                 item,
-                &self.album,
+                to,
                 &self.existing,
                 None,
                 Utc,
@@ -656,6 +759,7 @@ mod tests {
             };
             let metadata = &file["metadata"];
             let public = &file["pubMagicMetadata"];
+            let private = &file["magicMetadata"];
             Ok(Opened {
                 contents: object(&file["file"])?,
                 thumbnail: object(&file["thumbnail"])?,
@@ -668,6 +772,14 @@ mod tests {
                     assert_eq!(public["count"], fields.as_object().unwrap().len());
                     fields
                 },
+                private: if private.is_null() {
+                    Value::Null
+                } else {
+                    assert_eq!(private["version"], 1);
+                    let fields = document(&private["data"], &private["header"])?;
+                    assert_eq!(private["count"], fields.as_object().unwrap().len());
+                    fields
+                },
             })
         }
     }
@@ -677,6 +789,7 @@ mod tests {
         thumbnail: Vec<u8>,
         metadata: Value,
         public: Value,
+        private: Value,
     }
 
     fn png() -> Result<Vec<u8>, image::ImageError> {
@@ -735,10 +848,103 @@ mod tests {
         assert_eq!(opened.metadata["creationTime"], 1_600_000_000_000_000_i64);
         assert_eq!(opened.metadata.get("hasStaticThumbnail"), None);
         assert_eq!(opened.public["caption"], "Harbour");
+        assert_eq!(opened.private, Value::Null);
 
         let again = fixture.upload(Item::File(image)).await?;
         assert!(matches!(again, Outcome::AlreadyUploaded { file_id: 1 }));
         assert_eq!(fixture.files.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uses_the_sidecar_title_archive_and_favorite() -> TestResult {
+        let mut fixture = Fixture::new().await?;
+        let _mocks = fixture.accept_uploads().await;
+        let favorite = fixture
+            .server
+            .mock("POST", "/collections/add-files")
+            .match_body(Matcher::PartialJson(
+                json!({"collectionID": FAVORITES, "files": [{"id": 1}]}),
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        let mut image = fixture.write("IMG_1~1.png", &png()?)?;
+        image.sidecar = Some(Sidecar {
+            title: Some("IMG_1.png".into()),
+            favorited: true,
+            archived: true,
+            ..Sidecar::default()
+        });
+
+        let outcome = fixture.upload(Item::File(image.clone())).await?;
+        assert!(matches!(outcome, Outcome::Uploaded { file_id: 1 }));
+        let opened = fixture.open(0)?;
+        assert_eq!(opened.metadata["title"], "IMG_1.png");
+        assert_eq!(opened.private, json!({"visibility": 1}));
+        favorite.assert_async().await;
+        assert_eq!(fixture.favorites.added(), 1);
+
+        // Found by its title; already a favourite.
+        let again = fixture.upload(Item::File(image)).await?;
+        assert!(matches!(again, Outcome::AlreadyUploaded { file_id: 1 }));
+        favorite.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn files_already_uploaded_become_favorites() -> TestResult {
+        let mut fixture = Fixture::new().await?;
+        let mut image = fixture.write("a.jpg", b"bytes")?;
+        image.sidecar = Some(Sidecar {
+            favorited: true,
+            ..Sidecar::default()
+        });
+        let key = Key::generate();
+        let hash = metadata::hash_file(&image.path)?;
+        fixture
+            .existing
+            .lock()
+            .record(ALBUM, 77, "a.jpg", Kind::Image, &hash, &key);
+        let failing = fixture
+            .server
+            .mock("POST", "/collections/add-files")
+            .with_status(403)
+            .expect(1)
+            .create_async()
+            .await;
+        let outcome = fixture.upload(Item::File(image.clone())).await?;
+        assert!(matches!(
+            outcome,
+            Outcome::NotAddedToFavorites { file_id: 77, .. }
+        ));
+        failing.assert_async().await;
+        failing.remove_async().await;
+
+        let sent = Arc::new(Mutex::new(Value::Null));
+        let seen = sent.clone();
+        let favorite = fixture
+            .server
+            .mock("POST", "/collections/add-files")
+            .match_request(move |request| {
+                *seen.lock().unwrap() = serde_json::from_slice(request.body().unwrap()).unwrap();
+                true
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let outcome = fixture.upload(Item::File(image)).await?;
+        assert!(matches!(outcome, Outcome::AlreadyUploaded { file_id: 77 }));
+        favorite.assert_async().await;
+        // Favorites gets the key from the index.
+        let sent = sent.lock().unwrap()["files"][0].clone();
+        assert_eq!(sent["id"], 77);
+        let wrapped = secretbox::decrypt(
+            &b64::decode(sent["encryptedKey"].as_str().unwrap())?,
+            &Nonce::try_from_slice(&b64::decode(sent["keyDecryptionNonce"].as_str().unwrap())?)?,
+            &Key::from_bytes([6; 32]),
+        )?;
+        assert_eq!(wrapped, key.as_bytes());
         Ok(())
     }
 

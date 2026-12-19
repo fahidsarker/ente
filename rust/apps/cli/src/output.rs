@@ -147,6 +147,12 @@ pub struct UploadView {
     pub hidden: usize,
     pub links: usize,
     pub failures: Vec<UploadFailureView>,
+    /// Files to add to Favorites, for the plan.
+    #[serde(skip)]
+    pub to_favorite: usize,
+    /// Files to upload archived, for the plan.
+    #[serde(skip)]
+    pub to_archive: usize,
 }
 
 #[derive(Serialize)]
@@ -167,6 +173,8 @@ pub struct UploadCounts {
     pub already_uploaded: usize,
     pub unchanged: usize,
     pub placeholder_thumbnails: usize,
+    pub favorited: usize,
+    pub archived: usize,
     pub failed: usize,
     pub remaining: usize,
 }
@@ -177,6 +185,7 @@ pub enum SkipReason {
     Unsupported,
     Empty,
     TooLarge,
+    Trashed,
 }
 
 impl SkipReason {
@@ -185,6 +194,7 @@ impl SkipReason {
             Self::Unsupported => "unsupported",
             Self::Empty => "empty",
             Self::TooLarge => "too large",
+            Self::Trashed => "trashed in Immich",
         }
     }
 }
@@ -774,6 +784,20 @@ pub fn upload_plan(out: &mut impl Write, upload: &UploadView) -> Result<()> {
             count(upload.links, "symbolic link", "symbolic links")
         )?;
     }
+    let trashed = upload
+        .skipped
+        .iter()
+        .filter(|skip| skip.reason == SkipReason::Trashed)
+        .count();
+    for (files, what) in [
+        (trashed, "trashed in Immich (skipped)"),
+        (upload.to_favorite, "to add to Favorites"),
+        (upload.to_archive, "to upload as archived"),
+    ] {
+        if files > 0 {
+            writeln!(out, "{} {what}.", count(files, "file", "files"))?;
+        }
+    }
     for failure in &upload.failures {
         writeln!(out, "{}", upload_failure(failure))?;
     }
@@ -827,6 +851,14 @@ pub fn upload(upload: &UploadView, as_json: bool) -> Result<()> {
                 "uploaded files have"
             )
         )?;
+    }
+    if files.favorited > 0 {
+        let added = count(files.favorited, "file", "files");
+        writeln!(stdout, "{added} added to Favorites.")?;
+    }
+    if files.archived > 0 {
+        let archived = count(files.archived, "file", "files");
+        writeln!(stdout, "{archived} uploaded as archived.")?;
     }
     Ok(())
 }
