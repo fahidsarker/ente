@@ -1,16 +1,24 @@
 //! Uploading folders of photos and videos, as Ente Desktop does for drag and
 //! drop: file kinds, album planning, Google Takeout sidecars, dates from file
 //! names, Live Photo pairing, the index of files already uploaded, content
-//! hashes, metadata and thumbnails.
+//! hashes, metadata, thumbnails, encryption and the upload itself.
+//! [`upload::upload_item`] takes one photo, video or Live Photo all the way.
 
+pub mod albums;
 pub mod date;
+mod encrypt;
+pub mod error;
 pub mod existing;
 pub mod kind;
 pub mod live;
 pub mod metadata;
+mod object;
 pub mod plan;
 pub mod takeout;
+#[cfg(test)]
+mod test_session;
 pub mod thumbnail;
+pub mod upload;
 pub mod video;
 
 use std::path::Path;

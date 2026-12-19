@@ -2,10 +2,14 @@
 //! a file is already uploaded when a file the user owns has the same title,
 //! type and content hash.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+};
 
 use ente_core::crypto::Key;
 use ente_photos::files::{File, Kind};
+use tokio::sync::OwnedMutexGuard;
 
 /// Where a file being uploaded already is.
 #[derive(Debug, PartialEq, Eq)]
@@ -105,6 +109,41 @@ impl ExistingFiles {
             },
             None => Match::Elsewhere { file_id, key },
         }
+    }
+}
+
+/// [`ExistingFiles`] shared by the files being uploaded at the same time.
+pub struct SharedExistingFiles {
+    files: Mutex<ExistingFiles>,
+    claims: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl SharedExistingFiles {
+    pub fn new(files: ExistingFiles) -> Self {
+        Self {
+            files: Mutex::new(files),
+            claims: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ExistingFiles> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for other uploads with the same content, so that of two copies
+    /// uploaded at the same time the second one matches the first.
+    pub(crate) async fn claim(&self, hash: &str) -> OwnedMutexGuard<()> {
+        let claim = {
+            let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+            claims.retain(|_, claim| claim.strong_count() > 0);
+            let existing = claims.get(hash).and_then(Weak::upgrade);
+            existing.unwrap_or_else(|| {
+                let claim = Arc::default();
+                claims.insert(hash.to_owned(), Arc::downgrade(&claim));
+                claim
+            })
+        };
+        claim.lock_owned().await
     }
 }
 

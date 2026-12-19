@@ -10,6 +10,7 @@ use std::{
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use ente_core::{b64, crypto::hash::HashState};
 use ente_exif::{Limits, Mode, TextEncoding};
+use ente_photos::files::Kind;
 use serde::{Serialize, Serializer};
 
 use crate::{Location, date, takeout::Sidecar};
@@ -18,7 +19,7 @@ use crate::{Location, date, takeout::Sidecar};
 const HASH_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 /// The length of the BLAKE2b digest Ente uses for file hashes.
-const HASH_BYTES: usize = 64;
+pub(crate) const HASH_BYTES: usize = 64;
 
 /// A date written as never set by some cameras.
 const UNSET_DATE_TIME: &str = "4501-01-01T00:00:00";
@@ -43,6 +44,11 @@ pub fn hash_reader(mut reader: impl Read) -> io::Result<String> {
     Ok(b64::encode(&state.finalize()))
 }
 
+/// The content hash of a Live Photo, from its halves'.
+pub fn live_photo_hash(image_hash: &str, video_hash: &str) -> String {
+    format!("{image_hash}:{video_hash}")
+}
+
 /// What a file is on Ente. Serialized as the `fileType` number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileType {
@@ -57,6 +63,15 @@ impl FileType {
             Self::Image => 0,
             Self::Video => 1,
             Self::LivePhoto => 2,
+        }
+    }
+
+    /// The kind files of this type have once they're on Ente.
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Image => Kind::Image,
+            Self::Video => Kind::Video,
+            Self::LivePhoto => Kind::LivePhoto,
         }
     }
 }
@@ -353,7 +368,7 @@ impl Assembled {
     /// the hash becomes `imageHash:videoHash`.
     pub fn into_live_photo(mut self, video_hash: &str) -> Self {
         self.metadata.file_type = FileType::LivePhoto;
-        self.metadata.hash = format!("{}:{video_hash}", self.metadata.hash);
+        self.metadata.hash = live_photo_hash(&self.metadata.hash, video_hash);
         self
     }
 }

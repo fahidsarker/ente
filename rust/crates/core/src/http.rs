@@ -27,6 +27,9 @@ const LINK_DEVICE_TOKEN: HeaderName = HeaderName::from_static("x-auth-link-devic
 const CAST_ACCESS_TOKEN: HeaderName = HeaderName::from_static("x-cast-access-token");
 const SPACE_SESSION_TOKEN: HeaderName = HeaderName::from_static("x-space-session-token");
 
+#[cfg(not(target_arch = "wasm32"))]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error(transparent)]
@@ -113,12 +116,28 @@ pub struct Http {
 
 impl Http {
     pub fn new() -> Result<Self, Error> {
-        let builder = || -> Result<reqwest::ClientBuilder, Error> {
-            let builder = reqwest::Client::builder();
+        Self::build(|builder| {
             #[cfg(not(target_arch = "wasm32"))]
             let builder = builder
-                .connect_timeout(Duration::from_secs(15))
+                .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(Duration::from_secs(30));
+            builder
+        })
+    }
+
+    // The read timeout also runs while a request body is being sent, so it
+    // fails large uploads on slow connections. Bound each request with
+    // `RequestBuilder::timeout` instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_uploads() -> Result<Self, Error> {
+        Self::build(|builder| builder.connect_timeout(CONNECT_TIMEOUT))
+    }
+
+    fn build(
+        configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<Self, Error> {
+        let builder = || -> Result<reqwest::ClientBuilder, Error> {
+            let builder = configure(reqwest::Client::builder());
             #[cfg(target_os = "ios")]
             let builder = {
                 let mut tls = rustls::ClientConfig::builder_with_provider(
@@ -339,6 +358,10 @@ impl RequestBuilder {
 
     pub fn body(self, body: Vec<u8>) -> Self {
         Self(self.0.body(body))
+    }
+
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Self(self.0.timeout(timeout))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -714,6 +737,24 @@ mod tests {
             .unwrap();
 
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn request_timeout_is_a_retryable_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+
+        let error = Http::for_uploads()
+            .unwrap()
+            .put(&url)
+            .body(b"payload".to_vec())
+            .timeout(Duration::from_millis(50))
+            .send()
+            .await
+            .unwrap_err();
+
+        assert!(error.is_timeout());
+        assert!(error.is_retryable());
     }
 
     #[tokio::test]

@@ -3040,15 +3040,21 @@ name = "ente-photos-upload"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "ente-collections",
  "ente-core",
  "ente-exif",
  "ente-image",
+ "ente-live-photo",
  "ente-photos",
+ "ente-test-support",
  "image",
  "log",
+ "mockito",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
