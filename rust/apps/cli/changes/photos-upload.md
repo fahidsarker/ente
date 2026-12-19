@@ -1,0 +1,1 @@
+- Added `photos upload` to upload folders of photos and videos, end-to-end encrypted, like drag and drop in Ente Desktop.

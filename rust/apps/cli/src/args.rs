@@ -547,6 +547,7 @@ const UPLOAD_HELP: &str = "Encrypts files on this device and uploads them to you
 Albums:
   Each folder that directly holds photos or videos becomes an album with the folder's name.
   Files given directly go into an album named after the folder they are in.
+  Files in a folder named metadata, as in an Ente export, belong to the folder above it.
   Folders with the same name share an album. An album you own with exactly that name is used if there is one,
   unless it is hidden; otherwise a new one is created. --album NAME puts everything into one album instead.
 

@@ -97,6 +97,16 @@ Your data in Ente and exported files are untouched. If you have an existing Phot
 | `conflict: at .../IMG_0001.jpg: locally changed media`                                                      | You edited an exported file, or a file of yours occupies that path, and the CLI left it alone. Move it away to let the export write there. |
 | `export is incomplete`                                                                                      | The summary line shows pending copies and failures. Read the lines above it, fix the cause, and rerun.                                     |
 
+## Upload problems
+
+- `upload requires confirmation; supply --yes when running without interactive prompts`: without a terminal the CLI cannot ask. Preview with `--dry-run`, then add `--yes`.
+- `another upload is running for this account; wait for it to finish`: only one upload runs at a time for each account in a CLI home.
+- `this login has ended`, `your subscription has expired` and `storage limit exceeded`: the upload stopped and kept what it had uploaded. Fix the cause, then run the same command again.
+- `larger than your available storage`: that file does not fit; the upload continues with the others.
+- `something on your network, such as a proxy, hides the storage server's response headers`: upload large files from another network, or allow the `ETag` header in your proxy.
+- `ffmpeg and ffprobe not found on PATH`: videos get placeholder thumbnails. Install ffmpeg before uploading to avoid this.
+- `upload is incomplete`: some files failed. Read the lines above the summary, fix the cause, and run it again.
+
 ## The output path cannot be used
 
 - `output already exists: codes.txt`: `--output` never overwrites. Choose a new name, or let `auth export DIR` pick a dated name.

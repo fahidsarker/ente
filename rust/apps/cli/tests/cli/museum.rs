@@ -1673,3 +1673,6 @@ mod rewind;
 #[cfg(unix)]
 #[path = "memories_museum.rs"]
 mod memories;
+
+#[path = "upload_museum.rs"]
+mod upload;

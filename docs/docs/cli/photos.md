@@ -81,6 +81,53 @@ Error: cannot open Photos export /home/alice/Pictures/Ente: This folder contains
 
 The flag cannot adopt an arbitrary folder of photos; the folder must contain an export it recognises. Learn more in [Migration](./migration.md#take-over-a-photos-export).
 
+## Upload a folder
+
+```sh
+ente photos upload "$HOME/Pictures"
+ente photos upload "$HOME/Pictures/Rome" "$HOME/Pictures/Paris" --dry-run
+ente photos upload "$HOME/Downloads/IMG_0001.jpg" --album Holidays
+ente photos upload "$HOME/Pictures" --yes --no-input --json
+```
+
+`upload` encrypts photos and videos on your device and uploads them to your account, as drag and drop in Ente Desktop does. It shows the albums and files first, then asks for confirmation:
+
+```
+Looking for photos and videos.
+Checking what is already on Ente.
+TO UPLOAD  UNCHANGED  ALBUM ID          ALBUM
+412        0          new               Paris
+64         31         1580559962387112  Rome
+Skipping /home/alice/Pictures/Rome/map.pdf: unsupported.
+Upload 476 files to 2 albums? yes
+Uploaded 212/476 files.
+476 uploaded, 0 added from other albums, 0 already uploaded, 31 unchanged, 1 skipped, 0 failed.
+```
+
+`--dry-run` shows the plan without uploading or creating anything. `--yes` approves the upload; `--no-input` disables prompts and requires `--yes` unless previewing. Up to 4 files are uploaded at once; change that with `-j N` or `--jobs N`.
+
+Each folder that directly holds photos or videos becomes an album with the folder's name, and a file you pass directly goes into an album named after the folder it is in. Files in a folder named `metadata`, which Ente exports use, belong to the folder above it. Folders with the same name share an album. If you own an album with exactly that name, the files go there, unless the album is hidden; otherwise the CLI creates one. `--album NAME` puts everything into one album instead.
+
+- An image and a video that form a Live Photo are uploaded as one file, and count as one.
+- Google Takeout JSON files provide dates, locations, captions and album names. Favorites are not imported.
+- Hidden files and folders (names starting with a dot) and symbolic links inside folders are skipped and counted. Unsupported files, empty files and files of 10 GB or more are skipped and listed. `.txt`, `.html` and `.xmp` files are ignored.
+
+Press Ctrl-C to stop once the files being uploaded are done, or twice to stop right away. The next run continues where it left off: files uploaded from this device that have not changed since and are still in the album are skipped without being read. A file that is already in the album, with the same name, type and contents, is not uploaded again, whichever device or app it came from. If only another of your albums has it, the CLI adds that file to the album instead of uploading a copy. It does not look in hidden albums. Only one upload runs at a time for each account in a CLI home.
+
+Install [ffmpeg](https://ffmpeg.org/) to give videos thumbnails, durations, dates and locations; the CLI uses `ffmpeg` and `ffprobe` when they are on your `PATH`. Without them it shows a warning and continues: videos get a placeholder thumbnail, and most Live Photos are uploaded as separate photos and videos.
+
+The command exits with status 0 when every file is on Ente or was skipped as above, and 1 otherwise. If your login or subscription has expired or your storage is full, it stops, and you can run it again once that is resolved. The plan and progress go to stderr.
+
+With `--json`, `upload` returns one object:
+
+- `dryRun`, and `complete`, which is `true` when nothing failed and nothing is left to upload.
+- `stopped`: `null`, or why the run stopped early: `interrupted`, `sessionExpired`, `subscriptionExpired` or `storageLimitExceeded`.
+- `albums`: `id` (`null` until the album is created), `name`, `new`, `files` and `completed`.
+- `files`: the counts `total`, `uploaded`, `addedToAlbum`, `alreadyUploaded`, `unchanged`, `placeholderThumbnails`, `failed` and `remaining`. `unchanged` counts files skipped because an earlier run uploaded them, and `remaining` files not uploaded yet.
+- `skipped`: `path` and `reason` (`unsupported`, `empty` or `tooLarge`).
+- `failures`: `path` and `reason`.
+- `hidden` and `links`: how many hidden files and folders and symbolic links inside folders were skipped.
+
 ## Find and download a file
 
 ```sh
@@ -393,6 +440,7 @@ Lists return arrays and `view` returns one object. IDs are strings; timestamps a
 | `memories list`                                 | `title`, `type` (`onThisDay`, `people`, `trip`, `theme`, `time`, `yearsAgo`), `files` (`id`, `name`, `createdAt`; nullable `dateTime`)                                                                                                                                                                    |
 | `ml export`                                     | JSON Lines on stdout; see [Export machine learning data](#export-machine-learning-data)                                                                                                                                                                                                                   |
 | `usage`                                         | `email`, `planExpiresAt`, `planActive`, `totalBytes`, `usedBytes`, `freeBytes`, `planBytes`, `bonusBytes`; nullable `files`, `family` (`usedBytes`, `storageBytes`, `members`: `id`, `email`, `status`, `admin`, `usedBytes`, `storageLimitBytes`)                                                        |
+| `upload`                                        | `dryRun`, `complete`, `stopped` (nullable), `albums`, `files`, `skipped`, `hidden`, `links`, `failures`; see [Upload a folder](#upload-a-folder)                                                                                                                                                          |
 | `export`                                        | See [Automation](./automation.md#export-summary)                                                                                                                                                                                                                                                          |
 
 ## Read offline
@@ -401,7 +449,7 @@ Lists return arrays and `view` returns one object. IDs are strings; timestamps a
 
 ## Limits
 
-- The CLI does not import or upload photos.
+- The CLI uploads files and folders from your disk. It does not read zip files or XMP sidecars, and it uploads only to albums you own.
 - The CLI reviews pending uploads but cannot turn Require approval on or off for a link; use the Ente Photos app.
-- Up to 16 files are processed at once; change that with `--jobs N`.
+- An export processes up to 16 files at once; change that with `--jobs N`.
 - A non-empty destination must already be an export.
