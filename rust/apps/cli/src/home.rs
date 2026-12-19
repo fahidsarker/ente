@@ -99,6 +99,19 @@ impl LockedAccountHome {
         Ok(lock)
     }
 
+    /// Keeps a second upload from uploading the same files at the same time.
+    pub fn lock_uploads(&self) -> Result<File> {
+        let lock =
+            open_lock(&self.path.join("upload.lock")).context("cannot open the upload lock")?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("another upload is running for this account; wait for it to finish")
+            }
+            Err(fs::TryLockError::Error(error)) => Err(error).context("cannot lock uploads"),
+        }
+    }
+
     pub fn for_removal(self) -> Result<RemovalGuard> {
         let lock = open_lock(&self.path.with_extension("use.lock"))
             .context("cannot open the account use lock")?;

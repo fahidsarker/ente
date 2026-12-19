@@ -134,6 +134,73 @@ pub struct DuplicateAlbumView {
     pub name: String,
 }
 
+/// The plan and result of an upload. Files count Live Photos as one.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadView {
+    pub dry_run: bool,
+    pub complete: bool,
+    pub stopped: Option<&'static str>,
+    pub albums: Vec<UploadAlbumView>,
+    pub files: UploadCounts,
+    pub skipped: Vec<UploadSkipView>,
+    pub hidden: usize,
+    pub links: usize,
+    pub failures: Vec<UploadFailureView>,
+}
+
+#[derive(Serialize)]
+pub struct UploadAlbumView {
+    pub id: Option<String>,
+    pub name: String,
+    pub new: bool,
+    pub files: usize,
+    pub completed: usize,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadCounts {
+    pub total: usize,
+    pub uploaded: usize,
+    pub added_to_album: usize,
+    pub already_uploaded: usize,
+    pub unchanged: usize,
+    pub placeholder_thumbnails: usize,
+    pub failed: usize,
+    pub remaining: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkipReason {
+    Unsupported,
+    Empty,
+    TooLarge,
+}
+
+impl SkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Empty => "empty",
+            Self::TooLarge => "too large",
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct UploadSkipView {
+    pub path: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Serialize)]
+pub struct UploadFailureView {
+    pub path: String,
+    pub reason: String,
+}
+
 impl FileView {
     pub fn new(file: File, album_ids: &[i64], photo_time: i64) -> Result<Self> {
         Ok(Self {
@@ -647,6 +714,119 @@ pub fn duplicate_groups(out: &mut impl Write, groups: &[&DuplicateGroupView]) ->
             })
             .collect::<Vec<_>>();
         write_table(out, ["ACTION", "ID", "NAME", "ALBUMS"], &rows)?;
+    }
+    Ok(())
+}
+
+pub fn count(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+pub fn upload_plan(out: &mut impl Write, upload: &UploadView) -> Result<()> {
+    const SHOWN: usize = 10;
+    if upload.albums.is_empty() {
+        writeln!(out, "No photos or videos found.")?;
+    } else {
+        let rows = upload
+            .albums
+            .iter()
+            .map(|album| {
+                [
+                    (album.files - album.completed).to_string(),
+                    album.completed.to_string(),
+                    album.id.clone().unwrap_or_else(|| "new".into()),
+                    escape_controls(&album.name),
+                ]
+            })
+            .collect::<Vec<_>>();
+        write_table(out, ["TO UPLOAD", "UNCHANGED", "ALBUM ID", "ALBUM"], &rows)?;
+    }
+    for skip in upload.skipped.iter().take(SHOWN) {
+        writeln!(
+            out,
+            "Skipping {}: {}.",
+            escape_controls(&skip.path),
+            skip.reason.label()
+        )?;
+    }
+    if upload.skipped.len() > SHOWN {
+        writeln!(
+            out,
+            "Skipping {} more; use --json to list them all.",
+            upload.skipped.len() - SHOWN
+        )?;
+    }
+    if upload.hidden > 0 {
+        writeln!(
+            out,
+            "Skipping {}.",
+            count(
+                upload.hidden,
+                "hidden file or folder",
+                "hidden files and folders"
+            )
+        )?;
+    }
+    if upload.links > 0 {
+        writeln!(
+            out,
+            "Skipping {}.",
+            count(upload.links, "symbolic link", "symbolic links")
+        )?;
+    }
+    for failure in &upload.failures {
+        writeln!(out, "{}", upload_failure(failure))?;
+    }
+    Ok(())
+}
+
+pub fn upload_failure(failure: &UploadFailureView) -> String {
+    format!("{}: {}", escape_controls(&failure.path), failure.reason)
+}
+
+pub fn upload(upload: &UploadView, as_json: bool) -> Result<()> {
+    if as_json {
+        return json(upload);
+    }
+    let files = &upload.files;
+    let mut stdout = std::io::stdout().lock();
+    if upload.dry_run {
+        let albums = upload.albums.iter().filter(|a| a.completed < a.files);
+        writeln!(
+            stdout,
+            "Would upload {} to {}; {} unchanged, {} skipped, {} failed.",
+            count(files.remaining, "file", "files"),
+            count(albums.count(), "album", "albums"),
+            files.unchanged,
+            upload.skipped.len(),
+            files.failed,
+        )?;
+        return Ok(());
+    }
+    write!(
+        stdout,
+        "{} uploaded, {} added from other albums, {} already uploaded, {} unchanged, {} skipped, {} failed",
+        files.uploaded,
+        files.added_to_album,
+        files.already_uploaded,
+        files.unchanged,
+        upload.skipped.len(),
+        files.failed,
+    )?;
+    if files.remaining > 0 {
+        write!(stdout, ", {} remaining", files.remaining)?;
+    }
+    writeln!(stdout, ".")?;
+    if files.placeholder_thumbnails > 0 {
+        writeln!(
+            stdout,
+            "{} a placeholder thumbnail.",
+            count(
+                files.placeholder_thumbnails,
+                "uploaded file has",
+                "uploaded files have"
+            )
+        )?;
     }
     Ok(())
 }

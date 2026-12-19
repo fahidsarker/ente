@@ -22,7 +22,8 @@ pub enum Tool {
 /// Runs the video tools for the crate.
 pub trait VideoTools: Send + Sync {
     /// Runs `tool` with `args` and returns what it wrote to standard output.
-    /// Fails when the tool can't start, times out or exits unsuccessfully.
+    /// Fails when the tool can't start, times out or exits unsuccessfully,
+    /// with [`io::ErrorKind::NotFound`] when it isn't installed.
     fn run(&self, tool: Tool, args: &[OsString]) -> io::Result<Vec<u8>>;
 }
 
@@ -49,7 +50,11 @@ pub fn probe<Tz: TimeZone>(tools: &dyn VideoTools, input: &Path, zone: &Tz) -> O
     match parsed {
         Ok(info) => Some(info),
         Err(error) => {
-            log::warn!("Could not probe video {}: {error}", input.display());
+            log::log!(
+                failure_level(&error),
+                "Could not probe video {}: {error}",
+                input.display()
+            );
             None
         }
     }
@@ -73,9 +78,21 @@ pub fn thumbnail_frame(tools: &dyn VideoTools, input: &Path, hdr: bool) -> Optio
         }
     }
     if let Some(error) = last_error {
-        log::warn!("Could not extract a frame of {}: {error}", input.display());
+        log::log!(
+            failure_level(&error),
+            "Could not extract a frame of {}: {error}",
+            input.display()
+        );
     }
     None
+}
+
+/// A missing tool fails for every video, so it isn't worth a warning each time.
+fn failure_level(error: &io::Error) -> log::Level {
+    match error.kind() {
+        io::ErrorKind::NotFound => log::Level::Debug,
+        _ => log::Level::Warn,
+    }
 }
 
 /// `ffprobe` arguments that print the container and first video stream as

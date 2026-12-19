@@ -25,6 +25,9 @@ pub struct Candidate<'a> {
     pub size: u64,
     /// Whether a Takeout sidecar matched the file.
     pub has_sidecar: bool,
+    /// Whether the file was already uploaded on its own. Two such files don't
+    /// pair, but one still pairs with a new other half.
+    pub uploaded_alone: bool,
 }
 
 /// An upload item after pairing. Indices point into the candidates.
@@ -39,7 +42,8 @@ pub enum Cluster {
 /// the extension and Live Photo suffixes (`_3`, `_HVEC`, or Google's
 /// `IMG_1.mp4.jpg` for `IMG_1.mp4`), each is at most [`MAX_COMPONENT_SIZE`],
 /// and their creation times are within a day of each other, unless exactly
-/// one of them has a Takeout sidecar (Takeout omits the video's).
+/// one of them has a Takeout sidecar (Takeout omits the video's). Two files
+/// that were each uploaded alone don't pair.
 ///
 /// Desktop sorts by name and only compares neighbours, which misses pairs
 /// when other names sort between the halves (`IMG_1.jpg`, `IMG_10.jpg`,
@@ -182,6 +186,9 @@ fn pairs(
     {
         return false;
     }
+    if candidates[image].uploaded_alone && candidates[video].uploaded_alone {
+        return false;
+    }
 
     let (image_size, video_size) = (candidates[image].size, candidates[video].size);
     if image_size > MAX_COMPONENT_SIZE || video_size > MAX_COMPONENT_SIZE {
@@ -243,6 +250,7 @@ mod tests {
         path: &'static str,
         size: u64,
         sidecar: bool,
+        uploaded_alone: bool,
         time: Option<i64>,
     }
 
@@ -252,6 +260,7 @@ mod tests {
             path,
             size: 1024,
             sidecar: false,
+            uploaded_alone: false,
             time: Some(1_600_000_000_000_000),
         }
     }
@@ -264,6 +273,7 @@ mod tests {
                 path: Path::new(file.path),
                 size: file.size,
                 has_sidecar: file.sidecar,
+                uploaded_alone: file.uploaded_alone,
             })
             .collect();
         cluster_live_photos(&candidates, |index| files[index].time)
@@ -283,6 +293,15 @@ mod tests {
             ]),
             [live(2, 0), Cluster::Single(1)]
         );
+    }
+
+    #[test]
+    fn files_uploaded_alone_pair_only_with_new_ones() {
+        let mut files = [file("/a/IMG_1.heic"), file("/a/IMG_1.mov")];
+        files[0].uploaded_alone = true;
+        assert_eq!(cluster(&files), [live(0, 1)]);
+        files[1].uploaded_alone = true;
+        assert_eq!(cluster(&files), [Cluster::Single(0), Cluster::Single(1)]);
     }
 
     #[test]
@@ -380,6 +399,7 @@ mod tests {
                 path: Path::new(path),
                 size: 1,
                 has_sidecar: false,
+                uploaded_alone: false,
             })
             .collect();
         let clusters = cluster_live_photos(&candidates, |index| {

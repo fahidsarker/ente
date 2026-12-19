@@ -41,6 +41,34 @@ pub struct MediaFile {
     pub sidecar: Option<Sidecar>,
 }
 
+impl MediaFile {
+    /// When the photo or video was taken, in epoch microseconds, for pairing
+    /// Live Photos: the sidecar's time, then the embedded one (with dates
+    /// without an offset read in `zone`).
+    pub fn creation_time<Tz: TimeZone>(
+        &self,
+        tools: Option<&dyn VideoTools>,
+        zone: &Tz,
+    ) -> Option<i64> {
+        if let Some(time) = self.sidecar.as_ref().and_then(|s| s.creation_time) {
+            return Some(time);
+        }
+        let embedded = match classify(self.path.file_name()?.to_str()?) {
+            Classification::Media(MediaKind::Image) => {
+                metadata::read_image_metadata(&self.path, zone)
+            }
+            Classification::Media(MediaKind::Video) => {
+                video::probe(tools?, &self.path, zone).map(|info| info.embedded)
+            }
+            _ => None,
+        }?;
+        embedded
+            .creation_date
+            .map(|date| date.timestamp)
+            .or(embedded.creation_time)
+    }
+}
+
 /// What becomes one file on Ente.
 #[derive(Clone, Debug)]
 pub enum Item {
@@ -656,6 +684,31 @@ mod tests {
         image::RgbImage::from_pixel(8, 4, image::Rgb([200, 30, 30]))
             .write_to(&mut png, image::ImageFormat::Png)?;
         Ok(png.into_inner())
+    }
+
+    struct CreationTag;
+
+    impl VideoTools for CreationTag {
+        fn run(&self, _: video::Tool, _: &[std::ffi::OsString]) -> std::io::Result<Vec<u8>> {
+            let tags = json!({"creation_time": "2019-05-06T07:08:09Z"});
+            Ok(json!({"format": {"tags": tags}}).to_string().into_bytes())
+        }
+    }
+
+    #[test]
+    fn creation_time_comes_from_the_sidecar_then_the_file() {
+        let mut video = MediaFile {
+            path: "/a/clip.mov".into(),
+            sidecar: Some(Sidecar::default()),
+        };
+        assert_eq!(video.creation_time(None, &Utc), None);
+        let tagged = video.creation_time(Some(&CreationTag), &Utc);
+        assert_eq!(tagged, Some(1_557_126_489_000_000));
+        video.sidecar = Some(Sidecar {
+            creation_time: Some(5),
+            ..Sidecar::default()
+        });
+        assert_eq!(video.creation_time(Some(&CreationTag), &Utc), Some(5));
     }
 
     #[tokio::test]

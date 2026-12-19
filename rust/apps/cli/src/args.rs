@@ -436,6 +436,9 @@ Examples:
   ente photos export ~/Pictures/Ente --album Holidays --account personal"
     )]
     Export(PhotosExportArgs),
+    #[command(about = "Upload folders of photos and videos, as drag and drop in Ente Desktop does")]
+    #[command(after_long_help = UPLOAD_HELP)]
+    Upload(PhotosUploadArgs),
     #[command(about = "Show storage usage, plan status and file count")]
     #[command(
         after_long_help = "Reads your account details from the server; requires network access.
@@ -537,6 +540,81 @@ Each member has id, email, status (admin, member or invited), admin, usedBytes a
     #[command(about = "Summarize a year of your photos, as Ente Rewind does")]
     #[command(after_long_help = REWIND_HELP)]
     Rewind(RewindArgs),
+}
+
+const UPLOAD_HELP: &str = "Encrypts files on this device and uploads them to your account; requires network access.
+
+Albums:
+  Each folder that directly holds photos or videos becomes an album with the folder's name.
+  Files given directly go into an album named after the folder they are in.
+  Folders with the same name share an album. An album you own with exactly that name is used if there is one,
+  unless it is hidden; otherwise a new one is created. --album NAME puts everything into one album instead.
+
+What is uploaded:
+  Photos and videos. An image and a video that form a Live Photo are uploaded as one file.
+  Google Takeout JSON files are read for dates, locations, captions and album names.
+  Hidden files and folders (names starting with a dot) and symbolic links inside folders are skipped.
+  Unsupported, empty and 10 GB or larger files are skipped and listed; .txt, .html and .xmp files are ignored.
+
+Duplicates and resuming:
+  A file already in the album (same name, type and contents) is not uploaded again.
+  If only another of your albums has it, that file is added to the album without uploading it again.
+  Albums you have hidden are not searched.
+  Running the same command again continues where the last run stopped: files uploaded from this device that have
+  not changed since and are still in the album are skipped without being read.
+  Ctrl-C stops once the files being uploaded are done; press it again to stop right away.
+
+Videos:
+  ffmpeg and ffprobe, when found on PATH, provide video thumbnails, durations, dates and locations, and the dates
+  that pair Live Photos. Without them the upload warns and continues, with placeholder thumbnails.
+
+Without --dry-run, the upload asks for confirmation; --yes approves it and --no-input only disables prompts.
+The plan and progress go to stderr; the result goes to stdout.
+Exits with status 0 when every file is on Ente or was skipped as above, and 1 otherwise.
+JSON fields: dryRun, complete, stopped, albums, files, skipped, hidden, links, failures.
+stopped is null, interrupted, sessionExpired, subscriptionExpired or storageLimitExceeded.
+Each album has id (a string; null until it is created), name, new, files and completed.
+files contains total, uploaded, addedToAlbum, alreadyUploaded, unchanged, placeholderThumbnails, failed and remaining.
+unchanged counts files skipped because an earlier run uploaded them; remaining counts files not uploaded yet.
+A Live Photo counts as one file. skipped and failures list path and reason; a skipped reason is unsupported, empty
+or tooLarge. hidden and links count what was skipped inside folders.
+
+Examples:
+  ente photos upload ~/Pictures
+  ente photos upload ~/Pictures/Rome ~/Pictures/Paris --dry-run
+  ente photos upload ~/Downloads/IMG_0001.jpg --album Holidays
+  ente photos upload ~/Pictures --yes --no-input --json";
+
+#[derive(Args)]
+pub struct PhotosUploadArgs {
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        help = "Put every file into the album with this exact name instead of one per folder"
+    )]
+    pub album: Option<String>,
+    #[arg(
+        long,
+        help = "Show the albums and files without uploading or creating anything"
+    )]
+    pub dry_run: bool,
+    #[arg(long, help = "Approve the upload without prompting")]
+    pub yes: bool,
+    #[arg(
+        long,
+        short = 'j',
+        value_name = "N",
+        default_value = "4",
+        help = "Maximum number of files uploaded concurrently"
+    )]
+    pub jobs: NonZeroUsize,
+    #[arg(
+        value_name = "PATH",
+        required = true,
+        help = "Folders or files to upload"
+    )]
+    pub paths: Vec<PathBuf>,
 }
 
 #[derive(Args)]

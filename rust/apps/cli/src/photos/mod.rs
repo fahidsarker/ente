@@ -10,6 +10,7 @@ mod places;
 pub mod replica;
 mod rewind;
 mod similar;
+pub mod upload;
 
 use std::{cmp::Ordering, io::Seek, path::Path};
 
@@ -43,6 +44,7 @@ pub async fn run(command: PhotosCommand, selected: Option<&str>, options: &Optio
         PhotosCommand::Api(args) => return api::run(App::Photos, args, selected, options).await,
         PhotosCommand::Export(args) => return export::run(args, selected, options).await,
         PhotosCommand::Usage => return usage::photos(selected, options).await,
+        PhotosCommand::Upload(ref args) => upload::validate(args, options)?,
         PhotosCommand::Duplicates { ref command } => duplicates::validate(command, options)?,
         PhotosCommand::Album {
             command: AlbumCommand::Pending { ref command },
@@ -136,6 +138,7 @@ pub async fn run(command: PhotosCommand, selected: Option<&str>, options: &Optio
     }
     match command {
         PhotosCommand::Api(_) | PhotosCommand::Export(_) | PhotosCommand::Usage => unreachable!(),
+        PhotosCommand::Upload(args) => upload::run(args, session, db, home, options).await,
         PhotosCommand::Album { command } => album(command, &session, &replica, options).await,
         PhotosCommand::Duplicates { command } => {
             duplicates::run(command, &session, &mut replica, options).await
