@@ -574,7 +574,10 @@ Videos:
   that pair Live Photos. Without them the upload warns and continues, with placeholder thumbnails.
 
 Without --dry-run, the upload asks for confirmation; --yes approves it and --no-input only disables prompts.
-The plan and progress go to stderr; the result goes to stdout.
+The plan and progress go to stderr; the result goes to stdout. On a terminal, progress is a bar with files, bytes,
+speed and time left; otherwise a line every 10 seconds.
+--log FILE adds timestamped lines to FILE: the plan, each file uploaded, added, already there, skipped or failed,
+notes about files the CLI could not fully read, and the result.
 Exits with status 0 when every file is on Ente or was skipped as above, and 1 otherwise.
 JSON fields: dryRun, complete, stopped, albums, files, skipped, hidden, links, failures.
 stopped is null, interrupted, sessionExpired, subscriptionExpired or storageLimitExceeded.
@@ -616,6 +619,13 @@ pub struct PhotosUploadArgs {
         help = "Maximum number of files uploaded concurrently"
     )]
     pub jobs: NonZeroUsize,
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with = "dry_run",
+        help = "Add the plan, what became of each file and the result to this file"
+    )]
+    pub log: Option<PathBuf>,
     #[arg(
         value_name = "PATH",
         required = true,

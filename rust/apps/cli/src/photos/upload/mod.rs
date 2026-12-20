@@ -1,4 +1,6 @@
 mod ledger;
+mod log;
+mod progress;
 mod scan;
 mod tools;
 
@@ -6,12 +8,11 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -27,7 +28,7 @@ use ente_photos_upload::{
     error::{Error, Fatal},
     existing::{ExistingFiles, SharedExistingFiles},
     favorites::{self, Favorites},
-    kind::MediaKind,
+    kind::{Classification, MediaKind, classify},
     live::{Candidate, Cluster, cluster_live_photos},
     owning_folder,
     plan::{Mapping, plan_albums},
@@ -41,6 +42,7 @@ use crate::{
     args::{Options, PhotosUploadArgs},
     core_db::Db,
     home::LockedAccountHome,
+    logging,
     output::{
         self, SkipReason, UploadAlbumView, UploadCounts, UploadFailureView, UploadSkipView,
         UploadView, count,
@@ -49,10 +51,14 @@ use crate::{
 
 use super::replica::Replica;
 pub use ledger::SCHEMA;
+pub use log::Report;
+use log::UploadLog;
+use progress::{ItemProgress, Progress};
 use scan::FoundFile;
 use tools::InstalledTools;
 
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+/// Skipped files the plan lists on stderr.
+const SKIPS_SHOWN: usize = 10;
 
 /// A file planned for an album.
 struct Planned {
@@ -75,6 +81,16 @@ struct Pending {
 impl Pending {
     fn path(&self) -> String {
         self.files[0].path.to_string_lossy().into_owned()
+    }
+
+    /// The paths of its files, for the log.
+    fn paths(&self) -> String {
+        let paths = self.files.iter().map(|file| file.path.to_string_lossy());
+        output::escape_controls(&paths.collect::<Vec<_>>().join(" + "))
+    }
+
+    fn size(&self) -> u64 {
+        self.files.iter().map(|file| file.size).sum()
     }
 }
 
@@ -133,19 +149,115 @@ fn roots(args: &PhotosUploadArgs) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// Where an upload reports, from before the CLI logs in until the command
+/// ends, so that the log records every way a run can end.
+pub struct Started {
+    report: Arc<Report>,
+    _sink: logging::SinkGuard,
+}
+
+impl Started {
+    /// Opens the `--log` file, if there is one, and starts the log.
+    pub fn new(args: &PhotosUploadArgs) -> Result<Self> {
+        let log = match &args.log {
+            Some(path) => {
+                check_log_path(path, args)?;
+                Some(UploadLog::open(path)?)
+            }
+            None => None,
+        };
+        let report = Report::new(log);
+        let sink = logging::add_sink(report.clone());
+        report.log(&header(args));
+        Ok(Self {
+            report,
+            _sink: sink,
+        })
+    }
+
+    pub fn report(&self) -> Arc<Report> {
+        self.report.clone()
+    }
+
+    /// Logs how the command ended.
+    pub fn end(self, result: &Result<()>) {
+        match result {
+            Ok(()) => self.report.log("Finished."),
+            Err(error) => self.report.log(&format!("Error: {error:#}")),
+        }
+    }
+}
+
+/// Refuses a log that would be written into a file an upload reads: a photo,
+/// video or sidecar, or a file given to upload.
+fn check_log_path(log: &Path, args: &PhotosUploadArgs) -> Result<()> {
+    let target = fs::canonicalize(log).ok();
+    let names = [Some(log), target.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.file_name()?.to_str());
+    for name in names {
+        ensure!(
+            matches!(
+                classify(name),
+                Classification::NonMedia | Classification::Unsupported
+            ),
+            "{} is a photo, video or JSON file; choose another --log file, such as upload.log",
+            log.display()
+        );
+    }
+    if target.is_some() {
+        let being_uploaded = roots(args)?
+            .iter()
+            .any(|root| same_file::is_same_file(log, root).unwrap_or(false));
+        ensure!(
+            !being_uploaded,
+            "{} is being uploaded; choose another --log file, such as upload.log",
+            log.display()
+        );
+        // Another name for the file could be in a folder being uploaded.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                fs::metadata(log).map_or(true, |file| !file.is_file() || file.nlink() == 1),
+                "{} has other hard links; choose another --log file, such as upload.log",
+                log.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The log's first lines for a run.
+fn header(args: &PhotosUploadArgs) -> String {
+    let paths = args.paths.iter().map(|path| path.to_string_lossy());
+    let albums = match &args.album {
+        Some(name) => format!("Album: {}", output::escape_controls(name)),
+        None => "Albums: one per folder".into(),
+    };
+    format!(
+        "Starting ente photos upload, CLI {}.\nPaths: {}\n{albums}; up to {} files at once.",
+        env!("CARGO_PKG_VERSION"),
+        output::escape_controls(&paths.collect::<Vec<_>>().join(", ")),
+        args.jobs,
+    )
+}
+
 pub async fn run(
     args: PhotosUploadArgs,
     session: Session,
     db: Db,
     home: LockedAccountHome,
     options: &Options,
+    report: Arc<Report>,
 ) -> Result<()> {
     // Declared first so that the database closes before these locks go.
     let _storage_use = home.storage_use()?;
     let _uploads = (!args.dry_run).then(|| home.lock_uploads()).transpose()?;
     let mut db = db;
 
-    eprintln!("Looking for photos and videos.");
+    report.both("Looking for photos and videos.");
     let scan = scan::scan(&roots(&args)?);
     let mapping = match &args.album {
         Some(name) => Mapping::Single(name),
@@ -162,7 +274,7 @@ pub async fn run(
     replica.sync_collections(&session).await?;
     let collections = visible_albums(&replica)?;
     if !planned.is_empty() {
-        eprintln!("Checking what is already on Ente.");
+        report.both("Checking what is already on Ente.");
         replica.sync_files(&session, &collections).await?;
     }
     let targets: Vec<Option<i64>> = planned
@@ -246,8 +358,15 @@ pub async fn run(
     view.files.total = view.files.unchanged + pending.len();
     view.files.failed = view.failures.len();
 
-    output::upload_plan(&mut std::io::stderr().lock(), &view)?;
-    warn_about_missing_tools(&missing, &pending);
+    output::upload_plan(&mut std::io::stderr().lock(), &view, SKIPS_SHOWN)?;
+    if report.logging() {
+        let mut plan = Vec::new();
+        output::upload_plan(&mut plan, &view, usize::MAX)?;
+        report.log(&String::from_utf8_lossy(&plan));
+    }
+    if let Some(warning) = missing_tools_warning(&missing, &pending) {
+        report.both(&warning);
+    }
 
     let mut stopped = None;
     if !args.dry_run && !pending.is_empty() {
@@ -274,13 +393,23 @@ pub async fn run(
             installed,
             collections,
             jobs: args.jobs.get(),
+            report: report.clone(),
         };
-        stopped = uploader.run(pending, &mut db, &mut view).await?;
+        let run = uploader.run(pending, &mut db, &mut view).await;
+        if let Some(progress) = report.progress() {
+            progress.finish();
+        }
+        stopped = run?;
         view.files.favorited = favorites.added();
     }
 
     view.stopped = stopped.map(Stop::name);
     view.complete = view.files.failed == 0 && view.files.remaining == 0;
+    if report.logging() {
+        let mut summary = Vec::new();
+        output::upload_summary(&mut summary, &view)?;
+        report.log(&String::from_utf8_lossy(&summary));
+    }
     output::upload(&view, options.json)?;
     if let Some(stop) = stopped {
         anyhow::bail!(stop.message());
@@ -518,13 +647,13 @@ fn creation_times(
     times.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn warn_about_missing_tools(missing: &[&str], pending: &VecDeque<Pending>) {
+fn missing_tools_warning(missing: &[&str], pending: &VecDeque<Pending>) -> Option<String> {
     let videos = pending
         .iter()
         .filter(|upload| upload.files.iter().all(|f| f.kind == MediaKind::Video))
         .count();
     if missing.is_empty() || videos == 0 {
-        return;
+        return None;
     }
     let mut effects = Vec::new();
     if missing.contains(&"ffmpeg") {
@@ -533,7 +662,7 @@ fn warn_about_missing_tools(missing: &[&str], pending: &VecDeque<Pending>) {
     if missing.contains(&"ffprobe") {
         effects.push("no duration, recorded date or location");
     }
-    eprintln!(
+    Some(format!(
         "Warning: {} not found on PATH. {} will get {}.{} Install ffmpeg to avoid this.",
         missing.join(" and "),
         count(videos, "video", "videos"),
@@ -543,7 +672,7 @@ fn warn_about_missing_tools(missing: &[&str], pending: &VecDeque<Pending>) {
         } else {
             ""
         },
-    );
+    ))
 }
 
 struct Uploader {
@@ -556,9 +685,10 @@ struct Uploader {
     installed: Arc<InstalledTools>,
     collections: Vec<Collection>,
     jobs: usize,
+    report: Arc<Report>,
 }
 
-type Finished = (Pending, i64, Result<Outcome, Fatal>);
+type Finished = (Pending, i64, Result<Outcome, Fatal>, ItemProgress);
 
 impl Uploader {
     /// Uploads `pending`, counting results in `view`, until everything was
@@ -569,23 +699,28 @@ impl Uploader {
         db: &mut Db,
         view: &mut UploadView,
     ) -> Result<Option<Stop>> {
+        let bytes = pending.iter().map(Pending::size).sum();
+        let progress = Arc::new(Progress::new(pending.len(), bytes));
+        let progress = self.report.show(progress);
         let (send_interrupt, mut interrupt) = watch::channel(false);
         let installed = self.installed.clone();
+        let report = self.report.clone();
         let signals = tokio::spawn(async move {
             while tokio::signal::ctrl_c().await.is_ok() {
                 if send_interrupt.send_replace(true) {
                     installed.stop();
-                    eprintln!("Error: {}", Stop::Interrupted.message());
+                    if let Some(progress) = report.progress() {
+                        progress.finish();
+                    }
+                    report.both(&format!("Error: {}", Stop::Interrupted.message()));
                     std::process::exit(1);
                 }
-                eprintln!(
-                    "Stopping once the files being uploaded are done; press Ctrl-C again to stop now."
+                report.both(
+                    "Stopping once the files being uploaded are done; press Ctrl-C again to stop now.",
                 );
             }
         });
 
-        let total = pending.len();
-        let mut progress = Progress::new(total);
         let mut target: Option<(usize, Arc<TargetAlbum>)> = None;
         let mut uploads: JoinSet<Finished> = JoinSet::new();
         let mut stopped = None;
@@ -619,23 +754,27 @@ impl Uploader {
                                 anyhow::Error::from(error)
                             );
                             while let Some(upload) = pending.pop_front_if(|u| u.album == index) {
-                                fail(view, &upload, reason.clone());
+                                progress.item(upload.size()).finished(false);
+                                fail(view, &self.report, &upload, reason.clone());
                             }
                             continue;
                         }
                     },
                 };
                 if let Some(upload) = pending.pop_front() {
-                    self.start(&mut uploads, upload, album);
+                    let item = progress.item(upload.size());
+                    self.start(&mut uploads, upload, album, item);
                 }
             }
             tokio::select! {
                 finished = uploads.join_next() => {
                     let Some(finished) = finished else { break };
-                    let (upload, album_id, outcome) = finished.context("upload task failed")?;
+                    let (upload, album_id, outcome, item) =
+                        finished.context("upload task failed")?;
                     match outcome {
                         Ok(outcome) => {
-                            settle(db, view, &upload, album_id, outcome, &mut progress);
+                            let on_ente = settle(db, view, &self.report, &upload, album_id, outcome);
+                            item.finished(on_ente);
                         }
                         Err(fatal) => {
                             stopped.get_or_insert(Stop::Fatal(fatal));
@@ -656,129 +795,138 @@ impl Uploader {
         albums::find_or_create(&self.session, name, &self.collections).await
     }
 
-    fn start(&self, uploads: &mut JoinSet<Finished>, upload: Pending, album: Arc<TargetAlbum>) {
+    fn start(
+        &self,
+        uploads: &mut JoinSet<Finished>,
+        upload: Pending,
+        album: Arc<TargetAlbum>,
+        progress: ItemProgress,
+    ) {
         let (session, storage) = (self.session.clone(), self.storage.clone());
         let (existing, tools) = (self.existing.clone(), self.tools.clone());
         let favorites = self.favorites.clone();
         uploads.spawn(async move {
             let item = upload.item.clone();
+            let sent = |sent, of| progress.sent(sent, of);
             let to = Destination {
                 album: &album,
                 favorites: Some(&favorites),
+                progress: Some(&sent),
             };
             let outcome = upload_item(&session, &storage, item, to, &existing, tools, Local).await;
-            (upload, album.id, outcome)
+            (upload, album.id, outcome, progress)
         });
     }
 }
 
-/// Counts what became of `upload`, and records it when it's in the album, and
-/// in Favorites if it's a favourite.
+/// Counts and logs what became of `upload`, and records it when it's in the
+/// album, and in Favorites if it's a favourite. Returns whether it's in the
+/// album.
 fn settle(
     db: &mut Db,
     view: &mut UploadView,
+    report: &Report,
     upload: &Pending,
     album_id: i64,
     outcome: Outcome,
-    progress: &mut Progress,
-) {
+) -> bool {
     let files = &mut view.files;
     let archived = usize::from(upload.item.archived());
-    let file_id = match outcome {
+    let album = output::escape_controls(&view.albums[upload.album].name);
+    let paths = upload.paths();
+    let (file_id, line) = match outcome {
         Outcome::Uploaded { file_id } => {
             files.uploaded += 1;
             files.archived += archived;
-            file_id
+            let line = format!("Uploaded {paths} to \"{album}\" as file {file_id}.");
+            (file_id, line)
         }
         Outcome::UploadedWithStaticThumbnail { file_id } => {
             files.uploaded += 1;
             files.placeholder_thumbnails += 1;
             files.archived += archived;
-            file_id
+            let line = format!(
+                "Uploaded {paths} to \"{album}\" as file {file_id}, with a placeholder thumbnail."
+            );
+            (file_id, line)
         }
         Outcome::AlreadyUploaded { file_id } => {
             files.already_uploaded += 1;
-            file_id
+            let line = format!("Already uploaded {paths} to \"{album}\" as file {file_id}.");
+            (file_id, line)
         }
         Outcome::AddedToAlbum { file_id } => {
             files.added_to_album += 1;
-            file_id
+            let line =
+                format!("Added {paths} to \"{album}\" from another album as file {file_id}.");
+            (file_id, line)
         }
-        Outcome::Unsupported => return skip(view, upload, SkipReason::Unsupported),
-        Outcome::ZeroSize => return skip(view, upload, SkipReason::Empty),
-        Outcome::TooLarge => return skip(view, upload, SkipReason::TooLarge),
+        Outcome::Unsupported => return skip(view, report, upload, SkipReason::Unsupported),
+        Outcome::ZeroSize => return skip(view, report, upload, SkipReason::Empty),
+        Outcome::TooLarge => return skip(view, report, upload, SkipReason::TooLarge),
         Outcome::LargerThanAvailableStorage => {
-            return fail(view, upload, "larger than your available storage".into());
+            return fail(
+                view,
+                report,
+                upload,
+                "larger than your available storage".into(),
+            );
         }
         Outcome::Blocked => {
             let reason = "something on your network, such as a proxy, hides the storage server's response headers";
-            return fail(view, upload, reason.into());
+            return fail(view, report, upload, reason.into());
         }
         Outcome::Failed(error) => {
-            return fail(view, upload, format!("{:#}", anyhow::Error::from(error)));
+            let reason = format!("{:#}", anyhow::Error::from(error));
+            return fail(view, report, upload, reason);
         }
-        // Not recorded, so the next run tries again.
-        Outcome::NotAddedToFavorites { error, .. } => {
+        // Not recorded, so the next run tries again. It's on Ente all the
+        // same.
+        Outcome::NotAddedToFavorites { file_id, error } => {
             let error = anyhow::Error::from(error);
-            let reason = format!("uploaded, but could not be added to Favorites: {error:#}");
-            return fail(view, upload, reason);
+            let reason = format!(
+                "uploaded to \"{album}\" as file {file_id}, but could not be added to Favorites: {error:#}"
+            );
+            fail(view, report, upload, reason);
+            return true;
         }
     };
+    report.log(&line);
     files.remaining -= 1;
     view.albums[upload.album].completed += 1;
     let now = Utc::now().timestamp_micros();
     // Without the record the next run reads the file again, and finds it on
     // Ente.
     if let Err(error) = ledger::record(db, &upload.files, album_id, file_id, now) {
-        eprintln!(
+        report.both(&format!(
             "cannot record the upload of {}; the next run checks it again: {error}",
             output::escape_controls(&upload.path())
-        );
+        ));
     }
-    progress.completed();
+    true
 }
 
-fn skip(view: &mut UploadView, upload: &Pending, reason: SkipReason) {
+fn skip(view: &mut UploadView, report: &Report, upload: &Pending, reason: SkipReason) -> bool {
+    report.log(&format!("Skipped {}: {}.", upload.paths(), reason.label()));
     view.files.remaining -= 1;
     view.skipped.push(UploadSkipView {
         path: upload.path(),
         reason,
     });
+    false
 }
 
-fn fail(view: &mut UploadView, upload: &Pending, reason: String) {
+fn fail(view: &mut UploadView, report: &Report, upload: &Pending, reason: String) -> bool {
+    report.log(&format!("Failed {}: {reason}", upload.paths()));
     let failure = UploadFailureView {
         path: upload.path(),
         reason,
     };
-    eprintln!("{}", output::upload_failure(&failure));
+    report.eprintln(&output::upload_failure(&failure));
     view.files.remaining -= 1;
     view.files.failed += 1;
     view.failures.push(failure);
-}
-
-struct Progress {
-    completed: usize,
-    total: usize,
-    reported: Instant,
-}
-
-impl Progress {
-    fn new(total: usize) -> Self {
-        Self {
-            completed: 0,
-            total,
-            reported: Instant::now(),
-        }
-    }
-
-    fn completed(&mut self) {
-        self.completed += 1;
-        if self.reported.elapsed() >= PROGRESS_INTERVAL {
-            self.reported = Instant::now();
-            eprintln!("Uploaded {}/{} files.", self.completed, self.total);
-        }
-    }
+    false
 }
 
 #[cfg(test)]
@@ -966,6 +1114,8 @@ mod tests {
         view: UploadView,
         db: Db,
         files: Vec<PathBuf>,
+        /// What the run wrote to its log, without the times.
+        log: Vec<String>,
         _folder: tempfile::TempDir,
     }
 
@@ -1001,6 +1151,7 @@ mod tests {
             installed: Arc::default(),
             collections: Vec::new(),
             jobs: 1,
+            report: Report::new(Some(UploadLog::open(&folder.path().join("log")).unwrap())),
         };
         let mut view = UploadView {
             dry_run: false,
@@ -1030,11 +1181,15 @@ mod tests {
         let files = pending.iter().map(|u| u.files[0].path.clone()).collect();
         let mut db = database();
         let stopped = uploader.run(pending, &mut db, &mut view).await.unwrap();
+        let log = fs::read_to_string(folder.path().join("log")).unwrap();
+        // `2026-12-20 14:03:11 `
+        let log = log.lines().map(|line| line[20..].to_owned()).collect();
         Run {
             stopped,
             view,
             db,
             files,
+            log,
             _folder: folder,
         }
     }
@@ -1098,6 +1253,14 @@ mod tests {
         let mut uploaded = found("", MediaKind::Video);
         uploaded.path = run.files[1].clone();
         assert_eq!(ledger::find(&run.db, &uploaded, 5).unwrap(), Some(50));
+        let [one, two] = [0, 1].map(|index| run.files[index].display().to_string());
+        assert_eq!(
+            run.log,
+            [
+                format!("Failed {one}: {}", run.view.failures[0].reason),
+                format!("Uploaded {two} to \"Two\" as file 50, with a placeholder thumbnail."),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -89,6 +89,7 @@ ente photos upload "$HOME/Pictures/Rome" "$HOME/Pictures/Paris" --dry-run
 ente photos upload "$HOME/Downloads/IMG_0001.jpg" --album Holidays
 ente photos upload "$HOME/immich-archive" --dry-run
 ente photos upload "$HOME/Pictures" --yes --no-input --json
+ente photos upload "$HOME/Pictures" --log "$HOME/upload.log"
 ```
 
 `upload` encrypts photos and videos on your device and uploads them to your account, as drag and drop in Ente Desktop does. It shows the albums and files first, then asks for confirmation:
@@ -101,8 +102,25 @@ TO UPLOAD  UNCHANGED  ALBUM ID          ALBUM
 64         31         1580559962387112  Rome
 Skipping /home/alice/Pictures/Rome/map.pdf: unsupported.
 Upload 476 files to 2 albums? yes
-Uploaded 212/476 files.
+[=============>                ] 212/476 files · 1.2 GB / 3.4 GB · 8.1 MB/s · ETA 4m 31s
 476 uploaded, 0 added from other albums, 0 already uploaded, 31 unchanged, 1 skipped, 0 failed.
+```
+
+While files upload, a bar shows how many are on Ente, how many bytes are uploaded, the speed and the time left. Bytes are the sizes of the files on your device, and a large file moves the bar as each 20 MB part is uploaded. Files that are already on Ente, skipped or failed count as done when the CLI gets to them. When stderr isn't a terminal, for example when it goes to a file, the CLI prints a line every 10 seconds instead:
+
+```
+Uploaded 212/476 files, 1.2 GB of 3.4 GB, about 4 min left.
+```
+
+`--log FILE` adds a record of the run to the end of `FILE`, one line each with the local date and time: the paths and options, the plan with every skipped file, a line for each file uploaded, added from another album, already uploaded, skipped or failed, with its Ente file ID, notes about files the CLI could not fully read, such as unreadable metadata or a Live Photo it did not pair, and the result or the error that stopped the run. Files skipped because an earlier run uploaded them are counted, not listed. The log starts before the CLI logs in, so it also records a run that stops there. The log file can't be a photo, video or JSON file, or a file you are uploading, and `--log` can't be combined with `--dry-run`.
+
+```
+2026-12-20 14:03:11 Starting ente photos upload, CLI 0.4.10.
+2026-12-20 14:03:11 Paths: /home/alice/Pictures
+2026-12-20 14:03:11 Albums: one per folder; up to 4 files at once.
+2026-12-20 14:03:15 Uploaded /home/alice/Pictures/Rome/IMG_0001.jpg to "Rome" as file 1580559962387113.
+2026-12-20 14:03:16 Failed /home/alice/Pictures/Rome/IMG_0002.jpg: larger than your available storage
+2026-12-20 14:09:40 Finished.
 ```
 
 `--dry-run` shows the plan without uploading or creating anything. `--yes` approves the upload; `--no-input` disables prompts and requires `--yes` unless previewing. Up to 4 files are uploaded at once; change that with `-j N` or `--jobs N`.

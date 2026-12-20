@@ -176,7 +176,36 @@ fn uploaded_folders_become_albums_and_are_not_uploaded_twice() -> TestResult {
             assert!(albums(&home).is_empty());
             assert!(files(&home).is_empty());
 
-            let result = upload(&home, no_tools, &[path]);
+            let log = folder.path().join("upload.log");
+            let log_path = log.to_str().unwrap();
+            let result = upload(&home, no_tools, &[path, "--log", log_path]);
+            let text = fs::read_to_string(&log)?;
+            // `2026-12-20 14:03:11 `
+            let lines: Vec<_> = text.lines().map(|line| &line[20..]).collect();
+            assert!(
+                lines[0].starts_with("Starting ente photos upload, CLI "),
+                "{text}"
+            );
+            assert_eq!(lines[1], format!("Paths: {path}"));
+            assert_eq!(lines[2], "Albums: one per folder; up to 4 files at once.");
+            // Files are named by their full path.
+            let full = fs::canonicalize(&root)?;
+            let full = full.to_str().unwrap();
+            let uploads = lines.iter().filter(|line| line.starts_with("Uploaded "));
+            assert_eq!(uploads.count(), 5, "{text}");
+            for expected in [
+                format!("Uploaded {full}/2020/Rome/a.jpg to \"Rome\" as file "),
+                format!("Skipping {full}/document.pdf: unsupported."),
+                "Skipping 2 hidden files and folders.".into(),
+                "Warning: ffmpeg and ffprobe not found on PATH.".into(),
+                "5 uploaded, 0 added from other albums, 0 already uploaded".into(),
+            ] {
+                assert!(
+                    lines.iter().any(|line| line.starts_with(&expected)),
+                    "{expected}: {text}"
+                );
+            }
+            assert_eq!(lines.last(), Some(&"Finished."));
             assert_eq!(result["complete"], true);
             assert_eq!(
                 counts(&result),
@@ -243,7 +272,15 @@ fn uploaded_folders_become_albums_and_are_not_uploaded_twice() -> TestResult {
 
             // A copy in another folder is the same file in one more album.
             write(&root, "Copies/root.jpg", &photo("root"));
-            let result = upload(&home, no_tools, &[path]);
+            let result = upload(&home, no_tools, &[path, "--log", log_path]);
+            // Each run adds to the log.
+            let text = fs::read_to_string(&log)?;
+            assert_eq!(text.matches("Starting ente photos upload").count(), 2);
+            let added = format!(
+                " Added {full}/Copies/root.jpg to \"Copies\" from another album as file {}.\n",
+                uploaded["root.jpg"]["id"].as_str().unwrap()
+            );
+            assert!(text.contains(&added), "{added}: {text}");
             assert_eq!(
                 counts(&result),
                 json!({"total": 6, "addedToAlbum": 1, "unchanged": 5})

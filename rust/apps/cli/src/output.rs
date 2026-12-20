@@ -189,7 +189,7 @@ pub enum SkipReason {
 }
 
 impl SkipReason {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Unsupported => "unsupported",
             Self::Empty => "empty",
@@ -732,8 +732,8 @@ pub fn count(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-pub fn upload_plan(out: &mut impl Write, upload: &UploadView) -> Result<()> {
-    const SHOWN: usize = 10;
+/// The plan, listing up to `shown` skipped files.
+pub fn upload_plan(out: &mut impl Write, upload: &UploadView, shown: usize) -> Result<()> {
     if upload.albums.is_empty() {
         writeln!(out, "No photos or videos found.")?;
     } else {
@@ -751,7 +751,7 @@ pub fn upload_plan(out: &mut impl Write, upload: &UploadView) -> Result<()> {
             .collect::<Vec<_>>();
         write_table(out, ["TO UPLOAD", "UNCHANGED", "ALBUM ID", "ALBUM"], &rows)?;
     }
-    for skip in upload.skipped.iter().take(SHOWN) {
+    for skip in upload.skipped.iter().take(shown) {
         writeln!(
             out,
             "Skipping {}: {}.",
@@ -759,11 +759,11 @@ pub fn upload_plan(out: &mut impl Write, upload: &UploadView) -> Result<()> {
             skip.reason.label()
         )?;
     }
-    if upload.skipped.len() > SHOWN {
+    if upload.skipped.len() > shown {
         writeln!(
             out,
             "Skipping {} more; use --json to list them all.",
-            upload.skipped.len() - SHOWN
+            upload.skipped.len() - shown
         )?;
     }
     if upload.hidden > 0 {
@@ -812,8 +812,11 @@ pub fn upload(upload: &UploadView, as_json: bool) -> Result<()> {
     if as_json {
         return json(upload);
     }
+    upload_summary(&mut std::io::stdout().lock(), upload)
+}
+
+pub fn upload_summary(stdout: &mut impl Write, upload: &UploadView) -> Result<()> {
     let files = &upload.files;
-    let mut stdout = std::io::stdout().lock();
     if upload.dry_run {
         let albums = upload.albums.iter().filter(|a| a.completed < a.files);
         writeln!(

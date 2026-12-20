@@ -131,6 +131,8 @@ pub struct Destination<'a> {
     pub album: &'a TargetAlbum,
     /// Where favourites go too.
     pub favorites: Option<&'a Favorites>,
+    /// Told how much of the item's contents object storage holds so far.
+    pub progress: Option<object::Progress<'a>>,
 }
 
 /// Uploads `item` to the album, unless the account already has it. A new
@@ -153,7 +155,7 @@ where
     Tz: TimeZone + Send + 'static,
 {
     let favorites = to.favorites.filter(|_| item.favorited());
-    let upload = try_upload_item(session, storage, item, to.album, existing, tools, zone);
+    let upload = try_upload_item(session, storage, item, to, existing, tools, zone);
     let (outcome, file) = match upload.await {
         Ok(Done::Skipped(outcome)) => return Ok(outcome),
         Ok(Done::InAlbum(outcome, file_id, key)) => (outcome, Some((file_id, key))),
@@ -189,7 +191,7 @@ async fn try_upload_item<Tz>(
     session: &Session,
     storage: &Http,
     item: Item,
-    album: &TargetAlbum,
+    to: Destination<'_>,
     existing: &SharedExistingFiles,
     tools: Option<Arc<dyn VideoTools>>,
     zone: Tz,
@@ -197,6 +199,7 @@ async fn try_upload_item<Tz>(
 where
     Tz: TimeZone + Send + 'static,
 {
+    let album = to.album;
     let title = item.main().title()?.to_owned();
     let Some(file_type) = item.file_type()? else {
         return Ok(Done::Skipped(Outcome::Unsupported));
@@ -254,7 +257,7 @@ where
     })
     .await?;
     let is_static = prepared.assembled.metadata.has_static_thumbnail;
-    let file_id = upload_prepared(session, storage, album, &key, prepared).await?;
+    let file_id = upload_prepared(session, storage, to, &key, prepared).await?;
     existing
         .lock()
         .record(album.id, file_id, &title, kind, &hash, &key);
@@ -478,7 +481,7 @@ impl Prepared {
 async fn upload_prepared(
     session: &Session,
     storage: &Http,
-    album: &TargetAlbum,
+    to: Destination<'_>,
     key: &Key,
     prepared: Prepared,
 ) -> Result<i64, Error> {
@@ -535,10 +538,11 @@ async fn upload_prepared(
     let magic_metadata = MagicMetadata::new(&private, key)?;
     let pub_magic_metadata = MagicMetadata::new(&assembled.public, key)?;
     let thumbnail = blob::encrypt(&thumbnail.jpeg, key)?;
+    let album = to.album;
     let wrapped_key = secretbox::encrypt(key.as_bytes(), &album.key);
 
     let header = content.header();
-    let file = object::upload_file(session, storage, content).await?;
+    let file = object::upload_file(session, storage, content, to.progress).await?;
     let uploaded_thumbnail =
         object::upload_bytes(session, storage, thumbnail.encrypted_data).await?;
     let request = Request {
@@ -673,6 +677,7 @@ mod tests {
             let to = Destination {
                 album: &self.album,
                 favorites: Some(&self.favorites),
+                progress: None,
             };
             let upload = upload_item(
                 &self.session,

@@ -12,7 +12,7 @@ mod rewind;
 mod similar;
 pub mod upload;
 
-use std::{cmp::Ordering, io::Seek, path::Path};
+use std::{cmp::Ordering, io::Seek, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, Offset, TimeZone};
@@ -40,11 +40,27 @@ use crate::{
 use replica::Replica;
 
 pub async fn run(command: PhotosCommand, selected: Option<&str>, options: &Options) -> Result<()> {
+    let PhotosCommand::Upload(args) = &command else {
+        return run_command(command, selected, options, None).await;
+    };
+    upload::validate(args, options)?;
+    // Before logging in, so that the log also records failures there.
+    let started = upload::Started::new(args)?;
+    let result = run_command(command, selected, options, Some(started.report())).await;
+    started.end(&result);
+    result
+}
+
+async fn run_command(
+    command: PhotosCommand,
+    selected: Option<&str>,
+    options: &Options,
+    upload_report: Option<Arc<upload::Report>>,
+) -> Result<()> {
     match command {
         PhotosCommand::Api(args) => return api::run(App::Photos, args, selected, options).await,
         PhotosCommand::Export(args) => return export::run(args, selected, options).await,
         PhotosCommand::Usage => return usage::photos(selected, options).await,
-        PhotosCommand::Upload(ref args) => upload::validate(args, options)?,
         PhotosCommand::Duplicates { ref command } => duplicates::validate(command, options)?,
         PhotosCommand::Album {
             command: AlbumCommand::Pending { ref command },
@@ -138,7 +154,10 @@ pub async fn run(command: PhotosCommand, selected: Option<&str>, options: &Optio
     }
     match command {
         PhotosCommand::Api(_) | PhotosCommand::Export(_) | PhotosCommand::Usage => unreachable!(),
-        PhotosCommand::Upload(args) => upload::run(args, session, db, home, options).await,
+        PhotosCommand::Upload(args) => {
+            let report = upload_report.unwrap_or_else(|| upload::Report::new(None));
+            upload::run(args, session, db, home, options, report).await
+        }
         PhotosCommand::Album { command } => album(command, &session, &replica, options).await,
         PhotosCommand::Duplicates { command } => {
             duplicates::run(command, &session, &mut replica, options).await

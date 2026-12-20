@@ -32,6 +32,10 @@ const COMPLETE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The slowest connection waited for, in bytes per second.
 const MIN_SPEED: u64 = 16 * 1024;
 
+/// Told, each time object storage accepts a request for an object, how many of
+/// its bytes it holds so far and how many there are in all.
+pub type Progress<'a> = &'a (dyn Fn(u64, u64) + Sync);
+
 /// An object as `POST /files` refers to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadedObject {
@@ -63,17 +67,23 @@ pub async fn upload_bytes(
     upload_single(session, storage, Payload::new(bytes)?).await
 }
 
-/// Uploads everything `file` yields, holding at most one part of it.
+/// Uploads everything `file` yields, holding at most one part of it, and
+/// tells `progress` as parts are accepted.
 pub async fn upload_file<R: Read + Send + 'static>(
     session: &Session,
     storage: &Http,
     file: EncryptingReader<R>,
+    progress: Option<Progress<'_>>,
 ) -> Result<UploadedObject, Error> {
     if file.chunk_count() < CHUNKS_PER_PART {
         let (_, payload) = next_part(file).await?;
-        upload_single(session, storage, payload).await
+        let uploaded = upload_single(session, storage, payload).await?;
+        if let Some(progress) = progress {
+            progress(uploaded.size, uploaded.size);
+        }
+        Ok(uploaded)
     } else {
-        upload_multipart(session, storage, file).await
+        upload_multipart(session, storage, file, progress).await
     }
 }
 
@@ -105,6 +115,7 @@ async fn upload_multipart<R: Read + Send + 'static>(
     session: &Session,
     storage: &Http,
     mut file: EncryptingReader<R>,
+    progress: Option<Progress<'_>>,
 ) -> Result<UploadedObject, Error> {
     #[derive(Deserialize)]
     struct Upload {
@@ -128,6 +139,7 @@ async fn upload_multipart<R: Read + Send + 'static>(
         return Err(Error::InvalidResponse("unexpected number of part URLs"));
     }
     let mut etags = Vec::with_capacity(upload.part_urls.len());
+    let mut sent = 0;
     for url in &upload.part_urls {
         let payload;
         (file, payload) = next_part(file).await?;
@@ -136,6 +148,10 @@ async fn upload_multipart<R: Read + Send + 'static>(
                 .await?
                 .ok_or(Error::MissingETag)?,
         );
+        sent += payload.bytes.len() as u64;
+        if let Some(progress) = progress {
+            progress(sent, size);
+        }
     }
     complete(storage, &upload.complete_url, &etags).await?;
     Ok(UploadedObject {
@@ -265,7 +281,10 @@ fn complete_request(etags: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use ente_core::crypto::{
         Key,
@@ -327,10 +346,14 @@ mod tests {
             .create_async()
             .await;
 
-        let uploaded = upload_file(&session, &Http::for_uploads()?, file).await?;
+        let reports = Mutex::new(Vec::new());
+        let progress = |sent, of| reports.lock().unwrap().push((sent, of));
+        let storage = Http::for_uploads()?;
+        let uploaded = upload_file(&session, &storage, file, Some(&progress)).await?;
 
         assert_eq!(uploaded.object_key, "1/one");
         assert_eq!(uploaded.size, size as u64);
+        assert_eq!(*reports.lock().unwrap(), [(size as u64, size as u64)]);
         url.assert_async().await;
         put.assert_async().await;
         Ok(())
@@ -389,10 +412,16 @@ mod tests {
             .await;
 
         let file = file(5 * ENCRYPTION_CHUNK_SIZE + 1, &Key::generate())?;
-        let uploaded = upload_file(&session, &Http::for_uploads()?, file).await?;
+        let reports = Mutex::new(Vec::new());
+        let progress = |sent, of| reports.lock().unwrap().push((sent, of));
+        let storage = Http::for_uploads()?;
+        let uploaded = upload_file(&session, &storage, file, Some(&progress)).await?;
 
+        let size = 5 * DECRYPTION_CHUNK_SIZE as u64 + 18;
         assert_eq!(uploaded.object_key, "1/many");
-        assert_eq!(uploaded.size, 5 * DECRYPTION_CHUNK_SIZE as u64 + 18);
+        assert_eq!(uploaded.size, size);
+        let first = 5 * DECRYPTION_CHUNK_SIZE as u64;
+        assert_eq!(*reports.lock().unwrap(), [(first, size), (size, size)]);
         url.assert_async().await;
         for put in puts {
             put.assert_async().await;
@@ -411,12 +440,12 @@ mod tests {
         let _put = put_mock(&mut server, "/bucket/part1").create_async().await;
 
         let url = multipart_mocks(&mut server, 2).await;
-        let error = upload_file(&session, &storage, file()?).await;
+        let error = upload_file(&session, &storage, file()?, None).await;
         assert!(matches!(error, Err(Error::MissingETag)));
         url.remove_async().await;
 
         let _url = multipart_mocks(&mut server, 1).await;
-        let error = upload_file(&session, &storage, file()?).await;
+        let error = upload_file(&session, &storage, file()?, None).await;
         assert!(matches!(error, Err(Error::InvalidResponse(_))));
         Ok(())
     }

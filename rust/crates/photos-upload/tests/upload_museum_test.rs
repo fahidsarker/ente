@@ -53,6 +53,7 @@ fn uploaded_files_download_unchanged() -> TestResult {
                 let to = Destination {
                     album,
                     favorites: None,
+                    progress: None,
                 };
                 upload_item(&session, &storage, item, to, &existing, None, Utc).await
             };

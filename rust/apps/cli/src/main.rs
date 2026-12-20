@@ -9,6 +9,7 @@ mod db;
 mod family;
 mod feedback;
 mod home;
+mod logging;
 mod login;
 mod migration;
 mod output;
@@ -38,9 +39,7 @@ use vault::{Account, State, Vault};
 
 #[tokio::main]
 async fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
-        .format(|out, record| writeln!(out, "{}", record.args()))
-        .init();
+    logging::init();
     let mut command = args::command();
     let arguments: Vec<_> = std::env::args_os().collect();
     let matches = command
