@@ -3,6 +3,7 @@
 
 pub mod batch;
 pub mod convert;
+pub mod index;
 pub mod runtime;
 pub mod select;
 pub mod source;

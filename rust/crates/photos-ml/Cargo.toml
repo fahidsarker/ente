@@ -15,6 +15,7 @@ ente-photos.workspace = true
 flate2.workspace = true
 log.workspace = true
 ort = { workspace = true, features = ["load-dynamic"] }
+serde_json.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -23,9 +24,8 @@ tokio = { workspace = true, features = ["rt"] }
 [dev-dependencies]
 image.workspace = true
 mockito.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 zip.workspace = true
 
 [lints]
