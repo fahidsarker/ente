@@ -132,8 +132,18 @@ fn environment() -> MlResult<Environment> {
 
 static KLEIDIAI_ENABLED: AtomicBool = AtomicBool::new(true);
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+static COREML_ENABLED: AtomicBool = AtomicBool::new(true);
+
 pub(crate) fn set_kleidiai_enabled(enabled: bool) {
     KLEIDIAI_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn set_coreml_enabled(enabled: bool) {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    COREML_ENABLED.store(enabled, Ordering::Relaxed);
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    let _ = enabled;
 }
 
 pub(super) fn build_session(
@@ -180,7 +190,12 @@ pub(super) fn plan_providers(mode: ExecutionMode) -> Vec<ExecutionProvider> {
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 fn platform_default_providers() -> Vec<ExecutionProvider> {
-    vec![ExecutionProvider::CoreMl, ExecutionProvider::Cpu]
+    let mut providers = Vec::new();
+    if COREML_ENABLED.load(Ordering::Relaxed) {
+        providers.push(ExecutionProvider::CoreMl);
+    }
+    providers.push(ExecutionProvider::Cpu);
+    providers
 }
 
 #[cfg(target_os = "android")]
@@ -326,6 +341,29 @@ mod tests {
         assert_eq!(selected, (ExecutionProvider::Cpu, ExecutionProvider::Cpu));
         assert!(!attempted.contains(&ExecutionProvider::Xnnpack));
         assert!(!plan.has_fallback());
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[test]
+    fn disabling_coreml_plans_cpu_only() {
+        struct RestoreCoreMl;
+        impl Drop for RestoreCoreMl {
+            fn drop(&mut self) {
+                super::set_coreml_enabled(true);
+            }
+        }
+        let _restore = RestoreCoreMl;
+
+        super::set_coreml_enabled(false);
+        assert_eq!(
+            plan_providers(ExecutionMode::GpuPreferred),
+            vec![ExecutionProvider::Cpu]
+        );
+        super::set_coreml_enabled(true);
+        assert_eq!(
+            plan_providers(ExecutionMode::GpuPreferred),
+            vec![ExecutionProvider::CoreMl, ExecutionProvider::Cpu]
+        );
     }
 
     #[test]

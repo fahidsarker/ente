@@ -91,6 +91,11 @@ pub fn set_ml_execution_config(enable_webgpu: bool) {
     inference::set_webgpu_enabled(enable_webgpu);
 }
 
+// Call before creating sessions; existing sessions keep their configuration.
+pub fn set_coreml_enabled(enabled: bool) {
+    inference::set_coreml_enabled(enabled);
+}
+
 pub fn set_kleidiai_enabled(enabled: bool) {
     inference::set_kleidiai_enabled(enabled);
 }

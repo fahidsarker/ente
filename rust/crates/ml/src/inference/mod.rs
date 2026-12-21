@@ -11,7 +11,7 @@ mod tensor;
 
 pub use golden_test::tooling as golden_tooling;
 pub(crate) use litert::{set_gpu_program_cache_dir, set_library_path as set_litert_library_path};
-pub(crate) use onnx::{set_kleidiai_enabled, set_webgpu_enabled};
+pub(crate) use onnx::{set_coreml_enabled, set_kleidiai_enabled, set_webgpu_enabled};
 
 use backend::ProviderPlan;
 pub(crate) use backend::{

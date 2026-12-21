@@ -22,7 +22,7 @@ mod providers;
 mod webgpu;
 
 pub(in crate::inference) use providers::ExecutionProvider;
-pub(crate) use providers::set_kleidiai_enabled;
+pub(crate) use providers::{set_coreml_enabled, set_kleidiai_enabled};
 pub(crate) use webgpu::set_enabled as set_webgpu_enabled;
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]

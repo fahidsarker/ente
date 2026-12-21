@@ -3028,6 +3028,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ente-photos-ml"
+version = "0.0.0"
+dependencies = [
+ "ente-assets",
+ "ente-ml",
+ "flate2",
+ "image",
+ "log",
+ "ort",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "ente-photos-napi"
 version = "0.0.0"
 dependencies = [
