@@ -1,0 +1,160 @@
+use mockito::{Matcher, Mock, Server};
+
+use super::{discover::consent, *};
+
+const ACCOUNT: &str = "e6b355f0-5d4d-4fc3-b32c-a6c8f52b8210";
+
+fn set_consent(server: &mut Server, enabled: bool) -> Mock {
+    server
+        .mock("POST", "/remote-store/update")
+        .match_body(Matcher::Json(
+            json!({"key": "faceSearchEnabled", "value": enabled.to_string()}),
+        ))
+        .with_status(200)
+        .expect(1)
+        .create()
+}
+
+/// A stand-in for machine learning data on this device.
+fn seed_ml_directory(home: &TestHome) -> std::path::PathBuf {
+    let directory = home.dir.path().join("accounts").join(ACCOUNT).join("ml");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("ml.db"), b"stale").unwrap();
+    directory
+}
+
+#[test]
+fn ml_index_enable_and_disable_need_the_network_and_no_album() {
+    let server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    for command in ["enable", "disable"] {
+        let error = failure(&home.run(&["--offline", "photos", "ml", command]));
+        assert!(
+            error.contains(&format!(
+                "ml {command} changes an account setting; it requires network access"
+            )),
+            "{error}"
+        );
+        let error = failure(&home.run(&["photos", "ml", command, "--album", "Trips"]));
+        assert!(
+            error.contains(&format!("--album does not apply to ml {command}")),
+            "{error}"
+        );
+    }
+    let error = failure(&home.run(&["photos", "ml", "status", "extra"]));
+    assert!(error.contains("unexpected argument"), "{error}");
+}
+
+#[test]
+fn ml_index_enable_turns_machine_learning_on_only_when_off() {
+    let mut server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let off = consent(&mut server, false, 1);
+    let turned_on = set_consent(&mut server, true);
+
+    let output = success(home.run(&["photos", "ml", "enable", "--json"]));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"enabled": true, "changed": true})
+    );
+    off.assert();
+    turned_on.assert();
+    off.remove();
+    turned_on.remove();
+
+    let on = consent(&mut server, true, 1);
+    let untouched = server
+        .mock("POST", "/remote-store/update")
+        .expect(0)
+        .create();
+    let output = success(home.run(&["photos", "ml", "enable"]));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "Machine learning is already on for this account.\n"
+    );
+    on.assert();
+    untouched.assert();
+}
+
+#[test]
+fn ml_index_disable_turns_machine_learning_off_and_removes_local_data() {
+    let mut server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let directory = seed_ml_directory(&home);
+    let on = consent(&mut server, true, 1);
+    let turned_off = set_consent(&mut server, false);
+
+    let output = success(home.run(&["photos", "ml", "disable"]));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "Turned off machine learning for this account and removed the people and machine learning data on this device.\n"
+    );
+    assert!(!directory.exists());
+    on.assert();
+    turned_off.assert();
+    on.remove();
+    turned_off.remove();
+
+    let directory = seed_ml_directory(&home);
+    let off = consent(&mut server, false, 1);
+    let untouched = server
+        .mock("POST", "/remote-store/update")
+        .expect(0)
+        .create();
+    let output = success(home.run(&["photos", "ml", "disable", "--json"]));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"enabled": false, "changed": false})
+    );
+    assert!(!directory.exists());
+    off.assert();
+    untouched.assert();
+}
+
+#[test]
+fn ml_index_status_needs_machine_learning_on() {
+    let mut server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let directory = seed_ml_directory(&home);
+    let off = consent(&mut server, false, 1);
+
+    let error = failure(&home.run(&["photos", "ml", "status"]));
+    assert!(
+        error.contains(
+            "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to see machine learning status, or run `ente photos ml enable`"
+        ),
+        "{error}"
+    );
+    assert!(!directory.exists());
+    off.assert();
+}
+
+#[test]
+fn ml_index_a_failed_setting_change_is_reported() {
+    let mut server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let directory = seed_ml_directory(&home);
+    let on = consent(&mut server, true, 1);
+    let refused = server
+        .mock("POST", "/remote-store/update")
+        .with_status(400)
+        .expect(1)
+        .create();
+
+    let error = failure(&home.run(&["photos", "ml", "disable"]));
+    assert!(
+        error.contains("cannot turn off machine learning"),
+        "{error}"
+    );
+    assert!(
+        directory.exists(),
+        "local data is kept when the server refused"
+    );
+    on.assert();
+    refused.assert();
+}

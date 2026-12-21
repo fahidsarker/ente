@@ -4,6 +4,7 @@ mod export;
 mod memories;
 pub mod ml;
 mod ml_export;
+mod ml_status;
 mod pending;
 pub mod people;
 mod places;
@@ -36,6 +37,7 @@ use crate::{
     db, home,
     output::{self, AlbumView, FileView, MAX_CANDIDATES, select},
     usage,
+    vault::DbKey,
 };
 use replica::Replica;
 
@@ -61,6 +63,13 @@ async fn run_command(
         PhotosCommand::Api(args) => return api::run(App::Photos, args, selected, options).await,
         PhotosCommand::Export(args) => return export::run(args, selected, options).await,
         PhotosCommand::Usage => return usage::photos(selected, options).await,
+        PhotosCommand::Ml {
+            ref album,
+            command: command @ (MlCommand::Enable | MlCommand::Disable),
+        } => {
+            let enabled = matches!(command, MlCommand::Enable);
+            return set_ml(enabled, album.as_deref(), selected, options).await;
+        }
         PhotosCommand::Duplicates { ref command } => duplicates::validate(command, options)?,
         PhotosCommand::Album {
             command: AlbumCommand::Pending { ref command },
@@ -103,25 +112,13 @@ async fn run_command(
         && (needs_people(&command) || needs_ml(&command))
         && !ml_consent::granted(&session).await?
     {
-        let removed = ml::remove(&home.path);
-        let forgotten =
-            db::open(&home.path, &account.db_key, true).and_then(|mut db| people::forget(&mut db));
-        let failures: Vec<_> = [removed, forgotten]
-            .into_iter()
-            .filter_map(Result::err)
-            .collect();
-        for error in &failures {
-            eprintln!("{error:#}");
-        }
+        let failures = forget_ml(&home.path, &account.db_key);
         ensure!(
             ml_optional,
-            "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to {}",
+            "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to {}, or run `ente photos ml enable`",
             consent_purpose(&command)
         );
-        ensure!(
-            failures.is_empty(),
-            "machine learning is off for this account, but the people and machine learning data on this device could not be removed"
-        );
+        ensure!(failures.is_empty(), NOT_REMOVED);
         ml_used = false;
     }
     let people_needed = ml_used && needs_people(&command);
@@ -211,7 +208,7 @@ async fn run_command(
             let Some(cache) = cache.as_mut() else {
                 unreachable!()
             };
-            export_ml(
+            ml_command(
                 command,
                 album.as_deref(),
                 cache,
@@ -250,6 +247,71 @@ async fn run_command(
     }
 }
 
+const NOT_REMOVED: &str = "machine learning is off for this account, but the people and machine learning data on this device could not be removed";
+
+/// Removes the people and machine learning data on this device, printing and
+/// returning what could not be removed.
+fn forget_ml(account_dir: &Path, key: &DbKey) -> Vec<anyhow::Error> {
+    let removed = ml::remove(account_dir);
+    let forgotten = db::open(account_dir, key, true).and_then(|mut db| people::forget(&mut db));
+    let failures: Vec<_> = [removed, forgotten]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    for error in &failures {
+        eprintln!("{error:#}");
+    }
+    failures
+}
+
+async fn set_ml(
+    enabled: bool,
+    album: Option<&str>,
+    selected: Option<&str>,
+    options: &Options,
+) -> Result<()> {
+    let name = if enabled { "enable" } else { "disable" };
+    ensure!(album.is_none(), "--album does not apply to ml {name}");
+    ensure!(
+        !options.offline,
+        "ml {name} changes an account setting; it requires network access"
+    );
+    let (account, home) = home::open_account(selected, true)?;
+    let session = api::session(&account, App::Photos, true).await?;
+    let changed = ml_consent::granted(&session).await? != enabled;
+    if changed {
+        ml_consent::set(&session, enabled)
+            .await
+            .with_context(|| format!("cannot turn {} machine learning", on_off(enabled)))?;
+    }
+    let message = if enabled {
+        if changed {
+            "Turned on machine learning for this account."
+        } else {
+            "Machine learning is already on for this account."
+        }
+    } else {
+        ensure!(
+            forget_ml(&home.path, &account.db_key).is_empty(),
+            NOT_REMOVED
+        );
+        if changed {
+            "Turned off machine learning for this account and removed the people and machine learning data on this device."
+        } else {
+            "Machine learning was already off for this account; removed the people and machine learning data on this device."
+        }
+    };
+    output::action(
+        options.json,
+        &json!({ "enabled": enabled, "changed": changed }),
+        message,
+    )
+}
+
+fn on_off(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
+}
+
 fn left_out_without_ml(command: &PhotosCommand) -> &'static str {
     match command {
         PhotosCommand::Memories { .. } => "memories of people and themes are left out",
@@ -260,6 +322,10 @@ fn left_out_without_ml(command: &PhotosCommand) -> &'static str {
 fn consent_purpose(command: &PhotosCommand) -> &'static str {
     match command {
         PhotosCommand::Similar { .. } => "find similar photos",
+        PhotosCommand::Ml {
+            command: MlCommand::Status,
+            ..
+        } => "see machine learning status",
         PhotosCommand::Ml { .. } => "export machine learning data",
         _ if needs_ml(command) => "use Discover",
         _ => "see people",
@@ -610,7 +676,7 @@ async fn similar(
     .await
 }
 
-async fn export_ml(
+async fn ml_command(
     command: MlCommand,
     album: Option<&str>,
     cache: &mut ml::Cache,
@@ -619,11 +685,18 @@ async fn export_ml(
     options: &Options,
 ) -> Result<()> {
     let (album_id, incomplete) = sync_files(album, session, replica, options).await?;
-    let MlCommand::Export(args) = command;
-    ml_export::run(
-        &args, album_id, incomplete, cache, session, replica, options,
-    )
-    .await
+    match command {
+        MlCommand::Export(args) => {
+            ml_export::run(
+                &args, album_id, incomplete, cache, session, replica, options,
+            )
+            .await
+        }
+        MlCommand::Status => {
+            ml_status::run(album_id, incomplete, cache, session, replica, options).await
+        }
+        MlCommand::Enable | MlCommand::Disable => unreachable!(),
+    }
 }
 
 async fn place(

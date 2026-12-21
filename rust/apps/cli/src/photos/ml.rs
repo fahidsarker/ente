@@ -15,7 +15,7 @@ use ente_photos::{
     discover::{self, DiscoverQuery},
     memories::{self, CityLookup, MemoriesRequest, Period, SmartMemories},
     ml_data::{self, FETCH_LIMIT, MlData, Outcome},
-    ml_db::{CLIP_ML_VERSION, ClipEmbedding, FACE_ML_VERSION, FaceRow},
+    ml_db::{CLIP_ML_VERSION, ClipEmbedding, FACE_ML_VERSION, FaceRow, PET_ML_VERSION},
     ml_store::{self, Index, MlStore, VecDbError},
     people::PersonLinks,
     rewind::{self, RewindRequest, RewindState},
@@ -40,6 +40,10 @@ const BOOKKEEPING_SCHEMA: &str = "
     CREATE TABLE sync (id INTEGER PRIMARY KEY CHECK(id=1), cursor INTEGER NOT NULL);
     CREATE TABLE pending (id INTEGER PRIMARY KEY, size INTEGER NOT NULL);
 ";
+/// Files whose indexing failed because of the file itself; `at` is when, in
+/// Unix microseconds.
+const FAILED_SCHEMA: &str =
+    "CREATE TABLE failed (id INTEGER PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL);";
 const INDEX_KEY_ID: u64 = 1;
 const INDEX_KEY_CONTEXT: &[u8; kdf::CONTEXT_BYTES] = b"mlvecdb1";
 const HELD_EMBEDDING_VALUES: usize = 1 << 20;
@@ -54,6 +58,14 @@ pub struct Cache {
     store: MlStore,
     bookkeeping: Db,
     directory: PathBuf,
+}
+
+/// A file that indexing on this device could not process.
+pub struct Failure {
+    pub id: i64,
+    pub reason: String,
+    /// Unix microseconds.
+    pub at: i64,
 }
 
 pub async fn sync(
@@ -113,7 +125,7 @@ impl Cache {
         home::create(directory)
             .with_context(|| format!("cannot create {}", directory.display()))?;
         let mut bookkeeping = Db::new(db::connect(&bookkeeping_path, key, true)?);
-        bookkeeping.migrate(&[BOOKKEEPING_SCHEMA])?;
+        bookkeeping.migrate(&[BOOKKEEPING_SCHEMA, FAILED_SCHEMA])?;
         let unlock = db::sqlcipher_key(key);
         let index_key = Key::try_from_slice(&kdf::derive_subkey(
             &Key::from_bytes(key.0),
@@ -211,6 +223,46 @@ impl Cache {
     pub fn face_indexed(&self) -> Result<HashSet<i64>> {
         let indexed = self.store.db().face_indexed_file_ids(FACE_ML_VERSION);
         Ok(self.checked(indexed)?.into_keys().collect())
+    }
+
+    /// Files with both face and CLIP results at the current versions.
+    pub fn fully_indexed(&self) -> Result<HashSet<i64>> {
+        let indexed = self.store.db().get_fully_indexed_file_ids(false);
+        self.checked(indexed)
+    }
+
+    /// Files with pet results from this device at the current pet version.
+    pub fn pet_indexed(&self) -> Result<HashSet<i64>> {
+        let indexed = self.store.db().pet_indexed_file_ids(PET_ML_VERSION);
+        Ok(self.checked(indexed)?.into_keys().collect())
+    }
+
+    pub fn face_count(&self, file_ids: &[i64]) -> Result<u64> {
+        let count = self.store.db().count_detected_faces(file_ids);
+        Ok(self.checked(count)?.cast_unsigned())
+    }
+
+    /// Face clusters on this device, named or not.
+    pub fn cluster_count(&self) -> Result<usize> {
+        let clusters = self.store.db().cluster_id_to_face_count();
+        Ok(self.checked(clusters)?.len())
+    }
+
+    /// Files that failed to index, by file ID.
+    pub fn failures(&self) -> Result<Vec<Failure>> {
+        let failures: core_db::Result<Vec<Failure>> = self.bookkeeping.read(|db| {
+            let mut statement = db.prepare("SELECT id, reason, at FROM failed ORDER BY id")?;
+            Ok(statement
+                .query_map([], |row| {
+                    Ok(Failure {
+                        id: row.get(0)?,
+                        reason: row.get(1)?,
+                        at: row.get(2)?,
+                    })
+                })?
+                .collect::<SqliteResult<_>>()?)
+        });
+        self.checked(failures)
     }
 
     pub fn faces(&self, file_ids: &[i64]) -> Result<Vec<FaceRow>> {

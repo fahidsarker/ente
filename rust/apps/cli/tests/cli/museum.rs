@@ -1670,6 +1670,9 @@ mod similar;
 #[path = "rewind_museum.rs"]
 mod rewind;
 
+#[path = "ml_index_museum.rs"]
+mod ml_index;
+
 #[cfg(unix)]
 #[path = "memories_museum.rs"]
 mod memories;

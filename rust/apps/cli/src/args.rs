@@ -520,7 +520,7 @@ Each member has id, email, status (admin, member or invited), admin, usedBytes a
         #[command(subcommand)]
         command: SimilarCommand,
     },
-    #[command(about = "Export the machine learning data of your photos")]
+    #[command(about = "Turn machine learning on or off, and see or export its results")]
     Ml {
         #[arg(
             long,
@@ -1275,11 +1275,51 @@ Examples:
   ente photos ml export > ml.jsonl
   ente photos ml export --album Holidays --embeddings > holidays.jsonl";
 
+const ML_STATUS_HELP: &str = "Refreshes Photos data first; --offline reads previously synced data.
+Counts the machine learning results saved for your own photos, videos and Live Photos, including hidden ones; files others share with you are not counted.
+Requires machine learning to be on for your account.
+files: your photos, videos and Live Photos. indexed: files with face and CLIP results. waiting: files without them that have not failed.
+failed: files that could not be indexed on this device, listed with the reason; they are skipped until retried.
+petsIndexed: files with pet results from this device; pet results are kept only on this device.
+faces: faces found in your files. clusters: groups of similar faces on this device. namedPeople: people with a name.
+--album limits files, indexed, waiting, failed, petsIndexed and faces to that album; clusters and namedPeople cover the whole account.
+With --json, returns an object with those fields as integers, and failures, an array of fileId (string), reason (string) and failedAt (RFC 3339).
+
+Examples:
+  ente photos ml status
+  ente photos ml status --album Holidays --json";
+
+const ML_ENABLE_HELP: &str = "Requires network access.
+Turns on machine learning for your account, the same setting as Settings > Machine learning in the Ente Photos app.
+The Ente apps then index your photos on your devices and share the results through your account, end-to-end encrypted.
+With --json, returns enabled (boolean) and changed (boolean, false when it was already on).
+
+Example:
+  ente photos ml enable";
+
+const ML_DISABLE_HELP: &str = "Requires network access.
+Turns off machine learning for your account, the same setting as Settings > Machine learning in the Ente Photos app,
+then removes the people and machine learning data stored on this device, even when it was already off.
+Results already saved to your account stay there, as when you turn it off in the app.
+With --json, returns enabled (boolean) and changed (boolean, false when it was already off).
+
+Example:
+  ente photos ml disable";
+
 #[derive(Subcommand)]
 pub enum MlCommand {
     #[command(about = "Write faces, people and embeddings as JSON Lines")]
     #[command(after_long_help = ML_EXPORT_HELP)]
     Export(MlExportArgs),
+    #[command(about = "Count indexed, waiting and failed files, faces and people")]
+    #[command(after_long_help = ML_STATUS_HELP)]
+    Status,
+    #[command(about = "Turn on machine learning for this account")]
+    #[command(after_long_help = ML_ENABLE_HELP)]
+    Enable,
+    #[command(about = "Turn off machine learning and remove its data from this device")]
+    #[command(after_long_help = ML_DISABLE_HELP)]
+    Disable,
 }
 
 #[derive(Args)]

@@ -1212,6 +1212,8 @@ mod memories;
 
 mod ml_export;
 
+mod ml_index;
+
 #[cfg(feature = "museum")]
 mod mail;
 

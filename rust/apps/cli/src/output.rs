@@ -242,6 +242,38 @@ impl FileView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MlStatusView {
+    pub files: usize,
+    pub indexed: usize,
+    pub waiting: usize,
+    pub failed: usize,
+    pub pets_indexed: usize,
+    pub faces: u64,
+    pub clusters: usize,
+    pub named_people: usize,
+    pub failures: Vec<MlFailureView>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MlFailureView {
+    file_id: String,
+    reason: String,
+    failed_at: String,
+}
+
+impl MlFailureView {
+    pub fn new(file_id: i64, reason: String, failed_at_micros: i64) -> Result<Self> {
+        Ok(Self {
+            file_id: file_id.to_string(),
+            reason,
+            failed_at: timestamp(failed_at_micros)?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingView {
     #[serde(flatten)]
     file: FileView,
@@ -862,6 +894,65 @@ pub fn upload_summary(stdout: &mut impl Write, upload: &UploadView) -> Result<()
     if files.archived > 0 {
         let archived = count(files.archived, "file", "files");
         writeln!(stdout, "{archived} uploaded as archived.")?;
+    }
+    Ok(())
+}
+
+pub fn ml_status(status: &MlStatusView, as_json: bool) -> Result<()> {
+    if as_json {
+        return json(status);
+    }
+    let mut reasons: Vec<(&str, usize)> = Vec::new();
+    for failure in &status.failures {
+        match reasons
+            .iter_mut()
+            .find(|(reason, _)| *reason == failure.reason)
+        {
+            Some((_, count)) => *count += 1,
+            None => reasons.push((&failure.reason, 1)),
+        }
+    }
+    reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let failed = if reasons.is_empty() {
+        status.failed.to_string()
+    } else {
+        let reasons = reasons
+            .iter()
+            .map(|(reason, count)| format!("{count} {}", escape_controls(reason)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{} ({reasons})", status.failed)
+    };
+    write_fields(&[
+        ("Files", status.files.to_string()),
+        ("Indexed", status.indexed.to_string()),
+        ("Waiting", status.waiting.to_string()),
+        ("Failed", failed),
+        ("Pets indexed", status.pets_indexed.to_string()),
+        ("Faces", status.faces.to_string()),
+        ("Clusters", status.clusters.to_string()),
+        ("Named people", status.named_people.to_string()),
+    ])?;
+    if status.failures.is_empty() {
+        return Ok(());
+    }
+    let shown = status.failures.len().min(DEFAULT_LIST_LIMIT as usize);
+    let rows = status.failures[..shown]
+        .iter()
+        .map(|failure| {
+            [
+                failure.file_id.clone(),
+                failure.failed_at.clone(),
+                escape_controls(&failure.reason),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout)?;
+    write_table(&mut stdout, ["FILE ID", "FAILED AT", "REASON"], &rows)?;
+    stdout.flush()?;
+    if shown < status.failures.len() {
+        eprintln!("Showing the first {shown} failed files; use --json to see all.");
     }
     Ok(())
 }

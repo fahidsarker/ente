@@ -756,6 +756,23 @@ impl MlDb {
         self.read_column(&sql, params_from_iter(parameters))
     }
 
+    /// Counts detected faces (score above zero, so not the no-face placeholder
+    /// or an error result) at the current face version in `file_ids`.
+    pub fn count_detected_faces(&self, file_ids: &[i64]) -> Result<i64> {
+        let file_ids = serde_json::to_string(file_ids)
+            .map_err(|error| Error::Invalid(format!("could not encode file IDs: {error}")))?;
+        self.read_value(
+            r#"
+            SELECT COUNT(*)
+            FROM faces
+            WHERE file_id IN (SELECT value FROM json_each(?))
+                AND ml_version >= ?
+                AND score > 0
+            "#,
+            (file_ids, FACE_ML_VERSION),
+        )
+    }
+
     pub(crate) fn count_fully_indexed_files(&self, file_ids: &[i64]) -> Result<i64> {
         let file_ids = serde_json::to_string(file_ids)
             .map_err(|error| Error::Invalid(format!("could not encode file IDs: {error}")))?;
@@ -1009,6 +1026,21 @@ pub(in crate::ml_db) mod tests {
                 .unwrap(),
             3
         );
+    }
+
+    #[test]
+    fn counts_detected_faces_at_the_current_version_in_requested_files() {
+        let (_directory, db) = seeded();
+        db.bulk_insert_faces(&[face(11, 0, 0.0, 300.0, false)])
+            .unwrap();
+
+        assert_eq!(db.count_detected_faces(&[]).unwrap(), 0);
+        assert_eq!(
+            db.count_detected_faces(&(1..=11).collect::<Vec<_>>())
+                .unwrap(),
+            10
+        );
+        assert_eq!(db.count_detected_faces(&[1, 5, 6, 10, 11, 404]).unwrap(), 4);
     }
 
     #[test]
