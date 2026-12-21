@@ -11,7 +11,7 @@ use ente_image::{
 };
 
 use crate::{
-    decode::decode_image,
+    decode::{decode_image, decode_image_bytes},
     error::{MlError, MlResult},
     indexing::ImageSource,
     types::DecodedImage,
@@ -45,6 +45,18 @@ pub fn generate_face_thumbnails_from_path(
 ) -> MlResult<Vec<Vec<u8>>> {
     let decoded = decode_image(
         &ImageSource::Path(image_path.to_string()),
+        BoundedDecodeOptions::default(),
+        "face thumbnails",
+    )?;
+    generate_face_thumbnails(&decoded.image, face_boxes)
+}
+
+pub fn generate_face_thumbnails_from_bytes(
+    image_bytes: &[u8],
+    face_boxes: &[FaceBox],
+) -> MlResult<Vec<Vec<u8>>> {
+    let decoded = decode_image_bytes(
+        image_bytes,
         BoundedDecodeOptions::default(),
         "face thumbnails",
     )?;
@@ -267,7 +279,8 @@ mod tests {
 
     use super::{
         FaceBox, compute_crop_rect, face_thumbnail_dimensions, generate_face_thumbnails,
-        generate_face_thumbnails_from_path, select_resize_filter,
+        generate_face_thumbnails_from_bytes, generate_face_thumbnails_from_path,
+        select_resize_filter,
     };
     use crate::{
         decode::decode_image,
@@ -505,6 +518,12 @@ mod tests {
                 thumbnails,
                 generate_face_thumbnails(&decoded.image, &face_boxes).unwrap(),
                 "{name}"
+            );
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(
+                generate_face_thumbnails_from_bytes(&bytes, &face_boxes).unwrap(),
+                thumbnails,
+                "{name} from bytes"
             );
         }
     }

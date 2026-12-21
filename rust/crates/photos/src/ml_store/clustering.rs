@@ -45,11 +45,19 @@ pub struct FaceClusteringRun {
     next_offset: Option<usize>,
     bucket_size: usize,
     bucket_step: usize,
+    last_bucket: Option<ClusteredBucket>,
 }
 
 impl FaceClusteringRun {
     pub fn plan(&self) -> FaceClusteringPlan {
         self.plan
+    }
+
+    /// Returns the most recently committed bucket's counts, including when
+    /// `cluster_next_bucket` returned `Err(Error::Index(_))` after committing
+    /// SQLite assignments.
+    pub fn last_bucket(&self) -> Option<ClusteredBucket> {
+        self.last_bucket
     }
 
     fn next_bucket(&mut self) -> Option<Range<usize>> {
@@ -98,6 +106,7 @@ pub(super) fn cluster_in_memory(
         distance_threshold,
         bucket_size: BUCKET_SIZE,
         bucket_step: BUCKET_STEP,
+        last_bucket: None,
     };
     while let Some(bucket) = run.next_bucket() {
         let clustering = cluster_incrementally(
@@ -199,6 +208,7 @@ impl MlStore {
             distance_threshold: request.distance_threshold,
             bucket_size: BUCKET_SIZE,
             bucket_step: BUCKET_STEP,
+            last_bucket: None,
         })
     }
 
@@ -232,11 +242,13 @@ impl MlStore {
                 let clustered_faces = clustering.assignments.len();
                 run.record(bucket, &clustering.assignments);
                 run.cluster_means.extend(clustering.means);
-                written?;
-                Ok(Some(ClusteredBucket {
+                let result = ClusteredBucket {
                     clustered_faces,
                     processed_faces,
-                }))
+                };
+                run.last_bucket = Some(result);
+                written?;
+                Ok(Some(result))
             }
             Err(Error::StaleClusteringRun) => {
                 run.stale = true;

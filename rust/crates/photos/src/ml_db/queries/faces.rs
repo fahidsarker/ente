@@ -840,7 +840,7 @@ fn face_parameters(face: &FaceRow, precision: VectorPrecision) -> impl Params + 
     )
 }
 
-pub(crate) fn try_file_id_from_face_id(face_id: &str) -> Option<i64> {
+pub fn try_file_id_from_face_id(face_id: &str) -> Option<i64> {
     face_id
         .split_once('_')
         .and_then(|(file_id, _)| file_id.parse().ok())

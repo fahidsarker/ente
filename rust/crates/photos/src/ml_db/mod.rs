@@ -11,7 +11,7 @@ use crate::db::{self, Connection, Database, OpenOptions};
 pub use queries::clip::{CLIP_EMBEDDING_DIMENSIONS, CLIP_ML_VERSION, ClipEmbedding, ClipRow};
 pub(crate) use queries::clusters::ClusteringWrite;
 pub use queries::clusters::{ClusterCentroidRow, ClusterSummary};
-pub(crate) use queries::faces::try_file_id_from_face_id;
+pub use queries::faces::try_file_id_from_face_id;
 pub use queries::faces::{
     FACE_EMBEDDING_DIMENSIONS, FACE_ML_VERSION, FaceBox, FaceDetection, FaceForClustering, FaceRow,
     FaceWithoutEmbedding, ImageFaceBoxes, Landmark,

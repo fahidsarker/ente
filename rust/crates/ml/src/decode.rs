@@ -16,12 +16,35 @@ use crate::{
 
 static REUSABLE_RGB: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
+#[derive(Clone, Copy)]
+enum DecodeInput<'a> {
+    Path(&'a str),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> DecodeInput<'a> {
+    fn as_image_input(self) -> ImageInput<'a> {
+        match self {
+            Self::Path(path) => ImageInput::Path(path),
+            Self::Bytes(bytes) => ImageInput::Bytes(bytes),
+        }
+    }
+}
+
 pub(crate) fn decode_image(
     source: &ImageSource,
     options: BoundedDecodeOptions,
     subject: &str,
 ) -> MlResult<BoundedDecodedImage> {
     decode_image_reusing(source, options, subject, Vec::new())
+}
+
+pub(crate) fn decode_image_bytes(
+    bytes: &[u8],
+    options: BoundedDecodeOptions,
+    subject: &str,
+) -> MlResult<BoundedDecodedImage> {
+    decode_image_input(DecodeInput::Bytes(bytes), options, subject, Vec::new())
 }
 
 pub(crate) fn decode_image_reusing(
@@ -31,19 +54,28 @@ pub(crate) fn decode_image_reusing(
     reusable: Vec<u8>,
 ) -> MlResult<BoundedDecodedImage> {
     let input = match source {
-        ImageSource::Path(path) => ImageInput::Path(path),
-        ImageSource::Bytes(bytes) => ImageInput::Bytes(bytes),
+        ImageSource::Path(path) => DecodeInput::Path(path),
+        ImageSource::Bytes(bytes) => DecodeInput::Bytes(bytes),
     };
+    decode_image_input(input, options, subject, reusable)
+}
+
+fn decode_image_input(
+    input: DecodeInput<'_>,
+    options: BoundedDecodeOptions,
+    subject: &str,
+    reusable: Vec<u8>,
+) -> MlResult<BoundedDecodedImage> {
     #[cfg(all(feature = "apple-decoder", target_vendor = "apple"))]
-    if let Some(decoded) = ente_image::apple_decoder::decode(&input, options) {
+    if let Some(decoded) = ente_image::apple_decoder::decode(&input.as_image_input(), options) {
         return Ok(decoded);
     }
-    match decode_bounded_reusing(input, options, reusable) {
+    match decode_bounded_reusing(input.as_image_input(), options, reusable) {
         Err(ImageError::Decode(reason)) => {
             log::info!("Rust ML bounded decode refused: {subject} reason={reason}");
-            let image = match source {
-                ImageSource::Path(path) => decode_image_from_path(path)?,
-                ImageSource::Bytes(bytes) => decode_image_from_bytes(bytes)?,
+            let image = match input {
+                DecodeInput::Path(path) => decode_image_from_path(path)?,
+                DecodeInput::Bytes(bytes) => decode_image_from_bytes(bytes)?,
             };
             Ok(BoundedDecodedImage {
                 original_dimensions: image.dimensions.clone(),

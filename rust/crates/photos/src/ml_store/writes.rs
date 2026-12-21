@@ -152,6 +152,63 @@ impl MlStore {
         })
     }
 
+    /// Reconciles remote `PersonLinks` into `face_clusters` and `cluster_person`
+    /// under a single store mutation lock, preserving unaffected local unnamed
+    /// clusters. Returns the cluster IDs whose face membership changed.
+    pub fn sync_person_links(&self, links: &PersonLinks) -> Result<HashSet<String>> {
+        self.sync_person_links_with_hook(links, || {})
+    }
+
+    fn sync_person_links_with_hook(
+        &self,
+        remote_links: &PersonLinks,
+        before_write: impl FnOnce(),
+    ) -> Result<HashSet<String>> {
+        let _mutations = self.lock_mutations();
+        let existing_cluster_people = self.db.get_cluster_id_to_person_id()?;
+        let existing_cluster_faces = self.db.get_all_cluster_id_to_face_ids()?;
+
+        let mut existing_face_clusters = HashMap::new();
+        let mut merged_face_clusters = HashMap::new();
+        for (cluster_id, face_ids) in existing_cluster_faces {
+            let is_person_cluster = existing_cluster_people.contains_key(&cluster_id)
+                || remote_links.cluster_people.contains_key(&cluster_id);
+            for face_id in face_ids {
+                existing_face_clusters.insert(face_id.clone(), cluster_id.clone());
+                if !is_person_cluster && !remote_links.face_clusters.contains_key(&face_id) {
+                    merged_face_clusters.insert(face_id, cluster_id.clone());
+                }
+            }
+        }
+        for (face_id, cluster_id) in &remote_links.face_clusters {
+            merged_face_clusters.insert(face_id.clone(), cluster_id.clone());
+        }
+
+        let mut changed_clusters = HashSet::new();
+        for (face_id, old_cluster) in &existing_face_clusters {
+            if merged_face_clusters.get(face_id) != Some(old_cluster) {
+                changed_clusters.insert(old_cluster.clone());
+            }
+        }
+        for (face_id, new_cluster) in &merged_face_clusters {
+            if existing_face_clusters.get(face_id) != Some(new_cluster) {
+                changed_clusters.insert(new_cluster.clone());
+            }
+        }
+
+        before_write();
+
+        if !changed_clusters.is_empty() || remote_links.cluster_people != existing_cluster_people {
+            let result = self
+                .db
+                .replace_person_links(&merged_face_clusters, &remote_links.cluster_people);
+            self.bump_cluster_mutation_epoch();
+            result?;
+        }
+
+        Ok(changed_clusters)
+    }
+
     pub fn put_clip(&self, embeddings: &[ClipEmbedding]) -> Result<()> {
         if embeddings.is_empty() {
             return Ok(());
@@ -1912,5 +1969,126 @@ mod tests {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "vecdb"))
             .collect();
         assert!(vecdb_files.is_empty());
+    }
+
+    #[test]
+    fn sync_person_links_holds_mutation_lock_across_snapshot_and_write() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        use crate::people::PersonLinks;
+
+        let (_directory, store) = open();
+        store
+            .force_update_cluster_ids(&HashMap::from([("1_0".to_owned(), "c_old".to_owned())]))
+            .unwrap();
+        let remote = PersonLinks {
+            face_clusters: HashMap::from([("2_0".to_owned(), "c_ada".to_owned())]),
+            cluster_people: HashMap::from([("c_ada".to_owned(), "p_ada".to_owned())]),
+        };
+
+        let (spawned_tx, spawned_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let store_ref = &store;
+        thread::scope(|scope| {
+            let mutator = scope.spawn(move || {
+                spawned_rx.recv().unwrap();
+                store_ref
+                    .force_update_cluster_ids(&HashMap::from([(
+                        "1_0".to_owned(),
+                        "c_new".to_owned(),
+                    )]))
+                    .unwrap();
+                done_tx.send(()).unwrap();
+            });
+
+            let changed = store
+                .sync_person_links_with_hook(&remote, || {
+                    assert!(
+                        store.locks.mutations.try_lock().is_err(),
+                        "mutation lock must stay held between snapshot and write"
+                    );
+                    spawned_tx.send(()).unwrap();
+                })
+                .unwrap();
+            assert_eq!(changed, HashSet::from(["c_ada".to_owned()]));
+
+            done_rx.recv().unwrap();
+            mutator.join().unwrap();
+        });
+
+        assert_eq!(
+            store
+                .db()
+                .get_cluster_id_for_face_id("1_0")
+                .unwrap()
+                .as_deref(),
+            Some("c_new")
+        );
+        assert_eq!(
+            store
+                .db()
+                .get_cluster_id_for_face_id("2_0")
+                .unwrap()
+                .as_deref(),
+            Some("c_ada")
+        );
+    }
+
+    #[test]
+    fn sync_person_links_waits_for_in_progress_cluster_mutation() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        use crate::people::PersonLinks;
+
+        let (_directory, store) = open();
+        store
+            .force_update_cluster_ids(&HashMap::from([("1_0".to_owned(), "c_old".to_owned())]))
+            .unwrap();
+        let remote = PersonLinks {
+            face_clusters: HashMap::from([("2_0".to_owned(), "c_ada".to_owned())]),
+            cluster_people: HashMap::from([("c_ada".to_owned(), "p_ada".to_owned())]),
+        };
+
+        let guard = store.lock_mutations();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                started_tx.send(()).unwrap();
+                store.sync_person_links(&remote).unwrap();
+                done_tx.send(()).unwrap();
+            });
+
+            started_rx.recv().unwrap();
+            store
+                .db
+                .force_update_cluster_ids(&HashMap::from([("1_0".to_owned(), "c_new".to_owned())]))
+                .unwrap();
+            store.bump_cluster_mutation_epoch();
+            drop(guard);
+
+            done_rx.recv().unwrap();
+        });
+
+        assert_eq!(
+            store
+                .db()
+                .get_cluster_id_for_face_id("1_0")
+                .unwrap()
+                .as_deref(),
+            Some("c_new")
+        );
+        assert_eq!(
+            store
+                .db()
+                .get_cluster_id_for_face_id("2_0")
+                .unwrap()
+                .as_deref(),
+            Some("c_ada")
+        );
     }
 }

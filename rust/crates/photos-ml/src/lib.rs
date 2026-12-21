@@ -2,9 +2,12 @@
 //! clustering, people updates, text search and face crops for Ente Photos.
 
 pub mod batch;
+pub mod cluster;
 pub mod convert;
+pub mod crop;
 pub mod index;
 pub mod runtime;
+pub mod search;
 pub mod select;
 pub mod source;
 
