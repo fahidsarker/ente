@@ -158,3 +158,67 @@ fn ml_index_a_failed_setting_change_is_reported() {
     on.assert();
     refused.assert();
 }
+
+#[test]
+fn ml_index_index_needs_the_network() {
+    let server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let error = failure(&home.run(&[
+        "--offline",
+        "photos",
+        "ml",
+        "index",
+        "--cpu",
+        "--pets",
+        "--retry-failed",
+    ]));
+    assert!(
+        error.contains("ml index requires network access; remove --offline"),
+        "{error}"
+    );
+    let error = failure(&home.run(&["photos", "ml", "index", "--gpu"]));
+    assert!(error.contains("unexpected argument"), "{error}");
+}
+
+#[test]
+fn ml_index_index_needs_machine_learning_on() {
+    let mut server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let directory = seed_ml_directory(&home);
+    let off = consent(&mut server, false, 1);
+    let log = home.dir.path().join("ml.log");
+
+    let error = failure(&home.run(&["photos", "ml", "index", "--log", log.to_str().unwrap()]));
+    assert!(
+        error.contains(
+            "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to index your photos, or run `ente photos ml enable`"
+        ),
+        "{error}"
+    );
+    assert!(!directory.exists());
+    off.assert();
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("Starting ente photos ml index"), "{log}");
+    assert!(log.contains("Error: machine learning is off"), "{log}");
+}
+
+#[test]
+fn ml_index_index_refuses_a_second_run_for_the_account() {
+    let server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let accounts = home.dir.path().join("accounts");
+    fs::create_dir_all(&accounts).unwrap();
+    let running = fs::File::create(accounts.join(format!("{ACCOUNT}.ml.lock"))).unwrap();
+    running.lock().unwrap();
+
+    let error = failure(&home.run(&["photos", "ml", "index"]));
+    assert!(
+        error.contains(
+            "ente photos ml index is already running for this account; wait for it to finish"
+        ),
+        "{error}"
+    );
+}

@@ -6,6 +6,7 @@ use ente_photos::{
     people::{self, Person},
     similar_images::People,
 };
+use ente_photos_ml::cluster::SyncedPerson;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -168,21 +169,39 @@ pub fn records(db: &Db, incomplete: &mut bool) -> Result<Vec<Record>> {
     Ok(records)
 }
 
+/// The people with the JSON they were synced with, which clustering updates.
+pub fn synced(db: &Db, incomplete: &mut bool) -> Result<Vec<SyncedPerson>> {
+    let mut people = Vec::new();
+    for (id, updated_at, record) in rows(db)? {
+        match SyncedPerson::new(id.clone(), updated_at, record) {
+            Ok(person) => people.push(person),
+            Err(error) => {
+                eprintln!("person {}: {error:#}", escape_controls(&id));
+                *incomplete = true;
+            }
+        }
+    }
+    Ok(people)
+}
+
 impl Record {
     pub fn entry(&self) -> (&str, i64, &Person) {
         (&self.id, self.updated_at, &self.person)
     }
 }
 
-fn read(db: &Db) -> Result<Vec<Entry>> {
-    let rows: Vec<(String, i64, String)> = db.read(|db| {
+fn rows(db: &Db) -> Result<Vec<(String, i64, String)>> {
+    Ok(db.read(|db| {
         let mut statement =
             db.prepare("SELECT id,updated_at,record FROM photos_people ORDER BY id")?;
         Ok(statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<SqliteResult<_>>()?)
-    })?;
-    Ok(rows
+    })?)
+}
+
+fn read(db: &Db) -> Result<Vec<Entry>> {
+    Ok(rows(db)?
         .into_iter()
         .map(|(id, updated_at, record)| {
             let person = Person::from_json(&record).map_err(anyhow::Error::from);

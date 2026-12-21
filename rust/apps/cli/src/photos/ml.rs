@@ -15,7 +15,10 @@ use ente_photos::{
     discover::{self, DiscoverQuery},
     memories::{self, CityLookup, MemoriesRequest, Period, SmartMemories},
     ml_data::{self, FETCH_LIMIT, MlData, Outcome},
-    ml_db::{CLIP_ML_VERSION, ClipEmbedding, FACE_ML_VERSION, FaceRow, PET_ML_VERSION},
+    ml_db::{
+        CLIP_ML_VERSION, ClipEmbedding, FACE_ML_VERSION, FaceRow, PET_ML_VERSION, PetBodyRow,
+        PetFaceRow,
+    },
     ml_store::{self, Index, MlStore, VecDbError},
     people::PersonLinks,
     rewind::{self, RewindRequest, RewindState},
@@ -215,6 +218,11 @@ impl Cache {
         ))
     }
 
+    /// The local store, for indexing and clustering.
+    pub fn store(&self) -> &MlStore {
+        &self.store
+    }
+
     pub fn indexed(&self) -> Result<HashSet<i64>> {
         let indexed = self.store.db().clip_indexed_file_with_version();
         Ok(self.checked(indexed)?.into_keys().collect())
@@ -263,6 +271,49 @@ impl Cache {
                 .collect::<SqliteResult<_>>()?)
         });
         self.checked(failures)
+    }
+
+    /// Records that `id` could not be indexed because of the file itself, so
+    /// that later runs skip it.
+    pub fn record_failure(&mut self, id: i64, reason: &str, at: i64) -> Result<()> {
+        let recorded = self.bookkeeping.write(|tx| {
+            tx.execute(
+                "INSERT INTO failed VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET reason=excluded.reason, at=excluded.at",
+                (id, reason, at),
+            )?;
+            Ok(())
+        });
+        self.checked(recorded)
+    }
+
+    /// Forgets the failures of `file_ids`, so that they are tried again.
+    /// Returns how many there were.
+    pub fn clear_failures(&mut self, file_ids: &HashSet<i64>) -> Result<usize> {
+        let cleared = self.bookkeeping.write(|tx| {
+            let mut delete = tx.prepare_cached("DELETE FROM failed WHERE id=?1")?;
+            let mut cleared = 0;
+            for id in file_ids {
+                cleared += delete.execute([id])?;
+            }
+            Ok(cleared)
+        });
+        self.checked(cleared)
+    }
+
+    pub fn pet_faces(&self, file_ids: &[i64]) -> Result<Vec<PetFaceRow>> {
+        let faces = self
+            .store
+            .db()
+            .get_pet_faces_for_file_ids(file_ids, PET_ML_VERSION);
+        self.checked(faces)
+    }
+
+    pub fn pet_bodies(&self, file_ids: &[i64]) -> Result<Vec<PetBodyRow>> {
+        let bodies = self
+            .store
+            .db()
+            .get_pet_bodies_for_file_ids(file_ids, PET_ML_VERSION);
+        self.checked(bodies)
     }
 
     pub fn faces(&self, file_ids: &[i64]) -> Result<Vec<FaceRow>> {

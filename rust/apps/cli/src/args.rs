@@ -520,7 +520,9 @@ Each member has id, email, status (admin, member or invited), admin, usedBytes a
         #[command(subcommand)]
         command: SimilarCommand,
     },
-    #[command(about = "Turn machine learning on or off, and see or export its results")]
+    #[command(
+        about = "Index your photos, turn machine learning on or off, and see or export its results"
+    )]
     Ml {
         #[arg(
             long,
@@ -1270,10 +1272,37 @@ Box and landmark coordinates are fractions of the image width and height.
 With --embeddings, each face also has embedding, and each line has clip, an object with embedding, or null without CLIP results.
 An embedding is an object with scale (number) and values (integers from -127 to 127); each value times scale approximates the original.
 With --embedding-format float32, it is an array of numbers, the values the Ente apps stored.
+Files `ml index --pets` scanned on this device also have petFaces and petBodies, arrays of id (string); species (integer); score (number); detection (box, and landmarks for faces).
 
 Examples:
   ente photos ml export > ml.jsonl
   ente photos ml export --album Holidays --embeddings > holidays.jsonl";
+
+const ML_INDEX_HELP: &str = "Requires network access.
+Finds faces and computes search data for each photo, video and Live Photo you own, including hidden and archived ones,
+the way Ente Desktop does, and saves the results to your account, end-to-end encrypted. The Ente apps then skip those files.
+Files others share with you are not indexed. Videos are indexed from their thumbnail, Live Photos from their photo.
+Requires machine learning to be on for your account (`ente photos ml enable`).
+The first run downloads the machine learning models and runtime, a few hundred MB, shared by every account on this computer.
+Runs the models on the GPU when it can (CoreML on macOS, WebGPU elsewhere); --cpu runs them on the CPU only.
+Up to 4 files are downloaded at a time, and one is analysed at a time. Files are indexed newest first.
+Afterwards, groups similar faces and adds the new faces to the people you named in the Ente apps.
+Camera RAW, HEIC and similar files the decoder can't read are converted with sips on macOS, or vips if it is installed.
+A file that can't be indexed because of the file itself is listed as failed and skipped by later runs, until --retry-failed.
+Network errors are retried; after 10 files in a row fail with network errors, the run stops (server unreachable, run again later).
+Ctrl-C stops once the files in progress are done; the next run continues where it left off. Press it again to stop now.
+--pets also finds pets; pet results stay on this computer (see `ml status` and `ml export`).
+Other commands for this account wait until it finishes; a second ml index for it is refused.
+To keep a Mac awake overnight, run it as `caffeinate -i ente photos ml index`.
+Progress goes to stderr. With --json, returns a summary object: complete (boolean); stopped (string or null);
+files, selected, indexed, alreadyIndexed, failed, retryLater, conflicts, faces, petsIndexed, clusteredFaces, peopleUpdated (integers);
+failedByReason (object of counts); accelerator (coreml, webgpu, cpu or null).
+Exits 1 when the run stops early (Ctrl-C, network, an error) or a named person could not be updated; failed files don't change it.
+
+Examples:
+  ente photos ml index
+  ente photos ml index --album Holidays --log ml-index.log
+  ente photos ml index --retry-failed --cpu";
 
 const ML_STATUS_HELP: &str = "Refreshes Photos data first; --offline reads previously synced data.
 Counts the machine learning results saved for your own photos, videos and Live Photos, including hidden ones; files others share with you are not counted.
@@ -1308,6 +1337,9 @@ Example:
 
 #[derive(Subcommand)]
 pub enum MlCommand {
+    #[command(about = "Index your photos for faces and search, and update named people")]
+    #[command(after_long_help = ML_INDEX_HELP)]
+    Index(MlIndexArgs),
     #[command(about = "Write faces, people and embeddings as JSON Lines")]
     #[command(after_long_help = ML_EXPORT_HELP)]
     Export(MlExportArgs),
@@ -1320,6 +1352,25 @@ pub enum MlCommand {
     #[command(about = "Turn off machine learning and remove its data from this device")]
     #[command(after_long_help = ML_DISABLE_HELP)]
     Disable,
+}
+
+#[derive(Args)]
+pub struct MlIndexArgs {
+    #[arg(
+        long,
+        help = "Run the models on the CPU only, without CoreML or WebGPU"
+    )]
+    pub cpu: bool,
+    #[arg(long, help = "Also find pets; pet results stay on this computer")]
+    pub pets: bool,
+    #[arg(long, help = "Try again the files that failed in earlier runs")]
+    pub retry_failed: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Add what became of each file and the result to this file"
+    )]
+    pub log: Option<PathBuf>,
 }
 
 #[derive(Args)]

@@ -91,6 +91,7 @@ ente-paste = { path = "crates/paste" }
 ente-photobook = { path = "crates/photobook", default-features = false }
 ente-photos = { path = "crates/photos" }
 ente-photos-export = { path = "crates/photos-export" }
+ente-photos-ml = { path = "crates/photos-ml" }
 ente-photos-upload = { path = "crates/photos-upload" }
 ente-space = { path = "crates/space" }
 ente-test-support = { path = "crates/test-support" }

@@ -152,3 +152,285 @@ fn ml_index_enable_status_and_disable_against_museum() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn ml_index_skips_indexed_files_without_models_and_updates_people() -> TestResult {
+    Museum::run_async(|origin| async move {
+        let email = format!("ml-index-{}@example.org", Uuid::new_v4());
+        let owner = create_account(&origin, &email).await;
+        let home = TestHome::new();
+        login(&home, "photos", &email, &["--host", &origin]);
+        let error = failure(&home.run(&["photos", "ml", "index"]));
+        assert!(error.contains("to index your photos"), "{error}");
+        success(home.run(&["photos", "ml", "enable"]));
+
+        let (album, album_key) = create_album(&origin, &owner, "Trips", "album").await;
+        let mut files = Vec::new();
+        for title in ["Ada.jpg", "Ada again.jpg"] {
+            let metadata =
+                json!({"title": title, "fileType": 0, "creationTime": 1_700_000_000_000_000i64});
+            files.push(
+                upload_fixture(
+                    &origin,
+                    &owner,
+                    album,
+                    &album_key,
+                    title.as_bytes(),
+                    metadata,
+                )
+                .await,
+            );
+        }
+        for (position, (file, key)) in files.iter().enumerate() {
+            save_ml(&origin, &owner, *file, key, position, &[1]).await;
+        }
+        let people_key = create_people_key(&origin, &owner).await;
+        save_person(
+            &origin,
+            &owner,
+            &people_key,
+            None,
+            &json!({"name": "Ada", "assigned": [{"id": "cluster_ada", "faces": [face_id(files[0].0, 1)]}]}),
+        )
+        .await;
+
+        let log = home.dir.path().join("ml.log");
+        let summary = home.json(&["photos", "ml", "index", "--log", log.to_str().unwrap()]);
+        assert_eq!(summary["files"], 2, "{summary}");
+        assert_eq!(summary["selected"], 0, "{summary}");
+        assert_eq!(summary["alreadyIndexed"], 2, "{summary}");
+        assert_eq!(summary["indexed"], 0, "{summary}");
+        assert_eq!(summary["complete"], true, "{summary}");
+        assert_eq!(summary["stopped"], Value::Null, "{summary}");
+        assert_eq!(summary["peopleUpdated"], 1, "{summary}");
+        assert!(
+            !home.dir.path().join("assets").exists(),
+            "no models are downloaded when nothing needs indexing"
+        );
+        let log = fs::read_to_string(log).unwrap();
+        for line in [
+            "Starting ente photos ml index",
+            "Nothing to index",
+            "Already indexed: 2 files.",
+            "Finished.",
+        ] {
+            assert!(log.contains(line), "{log}");
+        }
+        let people = home.json(&["photos", "people", "list"]);
+        assert_eq!(people[0]["name"], "Ada", "{people}");
+        assert_eq!(people[0]["fileCount"], 2, "{people}");
+
+        let summary = home.json(&["photos", "ml", "index"]);
+        assert_eq!(
+            summary["peopleUpdated"], 0,
+            "a second run changes nothing: {summary}"
+        );
+        let text = String::from_utf8(success(home.run(&["photos", "ml", "index"])).stdout).unwrap();
+        assert_eq!(text, "Already indexed: 2 files.\n");
+        Ok(())
+    })
+}
+
+/// The decrypted `mldata` the server holds for `file_id`.
+#[cfg(feature = "ml-assets")]
+async fn remote_ml(origin: &str, owner: &AuthenticatedAccount, file_id: i64, key: &Key) -> Value {
+    use std::io::Read;
+
+    let response: Value = api(Method::POST, origin, owner, "/files/data/fetch")
+        .json(&json!({"fileIDs": [file_id], "type": "mldata"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sealed = &response["data"][0];
+    let encrypted = b64::decode(sealed["encryptedData"].as_str().unwrap()).unwrap();
+    let header = b64::decode(sealed["decryptionHeader"].as_str().unwrap()).unwrap();
+    let header = Header::try_from_slice(&header).unwrap();
+    let compressed = blob::decrypt(&encrypted, &header, key).unwrap();
+    let mut json = String::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_string(&mut json)
+        .unwrap();
+    serde_json::from_str(&json).unwrap()
+}
+
+#[cfg(all(feature = "ml-assets", unix))]
+#[test]
+fn ml_index_indexes_photos_with_the_models() -> TestResult {
+    Museum::run_async(|origin| async move {
+        let email = format!("ml-index-models-{}@example.org", Uuid::new_v4());
+        let owner = create_account(&origin, &email).await;
+        let home = TestHome::new();
+        // The models and runtime cached for the ente-ml tests.
+        let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/assets");
+        fs::create_dir_all(&cache).unwrap();
+        std::os::unix::fs::symlink(&cache, home.dir.path().join("assets")).unwrap();
+        login(&home, "photos", &email, &["--host", &origin]);
+        success(home.run(&["photos", "ml", "enable"]));
+
+        let people = include_bytes!("../../../../../infra/ml/playground/data/people.jpeg");
+        let mut plain = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| {
+            image::Rgb([(x * 2) as u8, (y * 3) as u8, 90])
+        }))
+        .write_to(&mut plain, image::ImageFormat::Png)
+        .unwrap();
+        let live = {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("image.jpeg", stored).unwrap();
+            zip.write_all(people).unwrap();
+            zip.start_file("video.mov", stored).unwrap();
+            zip.write_all(b"not a video").unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let (trips, trips_key) = create_album(&origin, &owner, "Trips", "album").await;
+        let (phone, phone_key) = create_album(&origin, &owner, "Phone", "album").await;
+        let mut files = Vec::new();
+        for (album, album_key, title, file_type, bytes, thumbnail) in [
+            (
+                trips,
+                &trips_key,
+                "people.jpeg",
+                0,
+                people.as_slice(),
+                b"x".as_slice(),
+            ),
+            (trips, &trips_key, "plain.png", 0, plain.get_ref(), b"x"),
+            (trips, &trips_key, "broken.jpg", 0, b"not a jpeg", b"x"),
+            (trips, &trips_key, "live.heic", 2, &live, b"x"),
+            // Videos are indexed from their thumbnail.
+            (trips, &trips_key, "clip.mp4", 1, b"not a video", people),
+            (
+                phone,
+                &phone_key,
+                "broken.mp4",
+                1,
+                b"not a video",
+                b"not an image",
+            ),
+        ] {
+            let metadata = json!({"title": title, "fileType": file_type, "creationTime": 1_700_000_000_000_000i64});
+            files.push(
+                upload_with_thumbnail(
+                    &origin, &owner, album, album_key, bytes, thumbnail, metadata,
+                )
+                .await,
+            );
+        }
+        let (people_photo, people_key) = &files[0];
+        let (plain_photo, plain_key) = &files[1];
+        // Results from a newer app, with a part this CLI doesn't know.
+        let mut body = crate::discover::encrypted_ml_data(
+            plain_key,
+            &json!({"futureKey": {"kept": true}, "clip": {"version": 1, "client": "io.ente.photos/1.0", "embedding": vec![0.0442; 512]}}),
+        );
+        body["fileID"] = json!(plain_photo);
+        body["type"] = json!("mldata");
+        api(Method::PUT, &origin, &owner, "/files/data")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let summary = home.json(&["photos", "ml", "index", "--cpu"]);
+        assert_eq!(summary["selected"], 6, "{summary}");
+        assert_eq!(summary["indexed"], 4, "{summary}");
+        assert_eq!(summary["failed"], 2, "{summary}");
+        assert_eq!(summary["failedByReason"], json!({"decode": 2}), "{summary}");
+        assert_eq!(summary["accelerator"], "cpu", "{summary}");
+        assert_eq!(summary["complete"], true, "{summary}");
+        assert!(summary["faces"].as_u64().unwrap() > 0, "{summary}");
+
+        let client = concat!("io.ente.cli/", env!("CARGO_PKG_VERSION"));
+        // The photo, the Live Photo's photo and the video's thumbnail.
+        for (file, key) in [&files[0], &files[3], &files[4]] {
+            let data = remote_ml(&origin, &owner, *file, key).await;
+            for part in ["face", "clip"] {
+                assert_eq!(data[part]["version"], 1, "{data}");
+                assert_eq!(data[part]["client"], client, "{data}");
+                assert_eq!(data[part]["flags"].as_i64().unwrap() & 1, 1, "{data}");
+            }
+            assert!(
+                !data["face"]["faces"].as_array().unwrap().is_empty(),
+                "{data}"
+            );
+        }
+        let data = remote_ml(&origin, &owner, *plain_photo, plain_key).await;
+        assert_eq!(data["futureKey"], json!({"kept": true}), "{data}");
+        assert_eq!(data["clip"]["client"], "io.ente.photos/1.0", "{data}");
+        assert_eq!(data["face"]["client"], client, "{data}");
+
+        let counts = status(&home, &[]);
+        assert_eq!(
+            (counts["indexed"].clone(), counts["failed"].clone()),
+            (json!(4), json!(2)),
+            "{counts}"
+        );
+        assert_eq!(
+            counts["failures"][0]["reason"], "cannot be decoded",
+            "{counts}"
+        );
+        let summary = home.json(&["photos", "ml", "index", "--cpu"]);
+        assert_eq!(
+            summary["selected"], 0,
+            "failed files are skipped: {summary}"
+        );
+        assert_eq!(summary["skippedFailed"], 2, "{summary}");
+        // Retrying in an album leaves the failures elsewhere alone.
+        let summary = home.json(&[
+            "photos",
+            "ml",
+            "index",
+            "--cpu",
+            "--retry-failed",
+            "--album",
+            "Trips",
+        ]);
+        assert_eq!(
+            (summary["selected"].clone(), summary["failed"].clone()),
+            (json!(1), json!(1)),
+            "{summary}"
+        );
+        assert_eq!(status(&home, &[])["failed"], 2);
+        let summary = home.json(&["photos", "ml", "index", "--cpu", "--retry-failed"]);
+        assert_eq!(
+            (summary["selected"].clone(), summary["failed"].clone()),
+            (json!(2), json!(2)),
+            "{summary}"
+        );
+
+        let before = remote_ml(&origin, &owner, *people_photo, people_key).await;
+        let summary = home.json(&["photos", "ml", "index", "--cpu", "--pets"]);
+        assert_eq!(summary["petsIndexed"], 4, "{summary}");
+        assert_eq!(summary["indexed"], 4, "{summary}");
+        assert_eq!(
+            remote_ml(&origin, &owner, *people_photo, people_key).await,
+            before,
+            "pets are not uploaded"
+        );
+        assert_eq!(status(&home, &[])["petsIndexed"], 4);
+        let export = success(home.run(&["photos", "ml", "export"]));
+        let lines: Vec<Value> = String::from_utf8(export.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line["petFaces"].is_array() && line["petBodies"].is_array()),
+            "{lines:?}"
+        );
+        Ok(())
+    })
+}

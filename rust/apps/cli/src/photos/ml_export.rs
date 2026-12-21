@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ente_core::Session;
 use ente_photos::{
-    ml_db::{ClipEmbedding, FaceBox, FaceRow, Landmark},
+    ml_db::{ClipEmbedding, FaceBox, FaceRow, Landmark, PetBodyRow, PetFaceRow},
     ml_store::quantize_i8,
     people::{PersonLinks, file_people, person_links},
 };
@@ -40,6 +40,19 @@ struct Line<'a> {
     faces: Option<Vec<Face<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clip: Option<Option<Clip>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pet_faces: Option<Vec<Pet>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pet_bodies: Option<Vec<Pet>>,
+}
+
+/// A pet face or body that `ml index --pets` found on this device.
+#[derive(Serialize)]
+struct Pet {
+    id: String,
+    species: i64,
+    score: f64,
+    detection: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -135,10 +148,14 @@ pub async fn run(
     incomplete |= ml::report_missing(missing, options);
     let with_faces = cache.face_indexed()?;
     let with_clip = cache.indexed()?;
+    let with_pets = cache.pet_indexed()?;
     let records = people::records(replica.db, &mut incomplete)?;
     let labels = labels(&records);
     let has_data = |id: &i64| {
-        with_faces.contains(id) || with_clip.contains(id) || labels.assigned.contains_key(id)
+        with_faces.contains(id)
+            || with_clip.contains(id)
+            || with_pets.contains(id)
+            || labels.assigned.contains_key(id)
     };
     for (id, error) in &scope.unreadable {
         if has_data(id) || pending.contains(id) {
@@ -164,12 +181,28 @@ pub async fn run(
                 .collect(),
             None => HashMap::new(),
         };
+        let mut pet_faces: HashMap<i64, Vec<PetFaceRow>> = HashMap::new();
+        let mut pet_bodies: HashMap<i64, Vec<PetBodyRow>> = HashMap::new();
+        for face in cache.pet_faces(batch)? {
+            pet_faces.entry(face.file_id).or_default().push(face);
+        }
+        for body in cache.pet_bodies(batch)? {
+            pet_bodies.entry(body.file_id).or_default().push(body);
+        }
         for &file_id in batch {
+            let pets = with_pets.contains(&file_id).then(|| {
+                (
+                    pet_faces.remove(&file_id).unwrap_or_default(),
+                    pet_bodies.remove(&file_id).unwrap_or_default(),
+                )
+            });
             let file_faces = with_faces
                 .contains(&file_id)
                 .then(|| faces.remove(&file_id).unwrap_or_default());
             let clip = clips.remove(&file_id);
-            match line(file_id, file_faces, clip, &labels, format) {
+            match line(file_id, file_faces, clip, &labels, format)
+                .and_then(|line| with_pet_rows(line, pets))
+            {
                 Ok(line) => {
                     face_count += line.faces.as_ref().map_or(0, Vec::len);
                     exported += 1;
@@ -270,7 +303,57 @@ fn line<'a>(
                 .transpose()
             })
             .transpose()?,
+        pet_faces: None,
+        pet_bodies: None,
     })
+}
+
+/// Adds the pets found on this device, when the file was scanned for them.
+fn with_pet_rows<'a>(
+    mut line: Line<'a>,
+    pets: Option<(Vec<PetFaceRow>, Vec<PetBodyRow>)>,
+) -> Result<Line<'a>> {
+    let Some((faces, bodies)) = pets else {
+        return Ok(line);
+    };
+    let pet = |id: String, species, score, detection: &str| -> Result<Pet> {
+        Ok(Pet {
+            detection: serde_json::from_str(detection)
+                .with_context(|| format!("pet {}: invalid detection", escape_controls(&id)))?,
+            id,
+            species,
+            score,
+        })
+    };
+    line.pet_faces = Some(
+        faces
+            .into_iter()
+            .filter(PetFaceRow::is_detected)
+            .map(|face| {
+                pet(
+                    face.pet_face_id,
+                    face.species,
+                    face.score,
+                    &face.detection_json,
+                )
+            })
+            .collect::<Result<_>>()?,
+    );
+    line.pet_bodies = Some(
+        bodies
+            .into_iter()
+            .filter(PetBodyRow::is_detected)
+            .map(|body| {
+                pet(
+                    body.pet_body_id,
+                    body.species,
+                    body.score,
+                    &body.detection_json,
+                )
+            })
+            .collect::<Result<_>>()?,
+    );
+    Ok(line)
 }
 
 fn detected_faces<'a>(

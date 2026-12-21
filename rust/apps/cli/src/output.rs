@@ -1,4 +1,8 @@
-use std::{fmt::Display, io::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+    io::Write,
+};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat};
@@ -17,6 +21,7 @@ use ente_photos::{
     people::Person,
     similar_images::Group,
 };
+use ente_photos_ml::index::PermanentFailure;
 use serde::Serialize;
 use serde_json::json as json_value;
 use uuid::Uuid;
@@ -269,6 +274,66 @@ impl MlFailureView {
             reason,
             failed_at: timestamp(failed_at_micros)?,
         })
+    }
+}
+
+/// What `ml index` did.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MlIndexView {
+    pub complete: bool,
+    pub stopped: Option<&'static str>,
+    /// Owned photos, videos and Live Photos in scope.
+    pub files: usize,
+    /// Files that needed indexing when the run started.
+    pub selected: usize,
+    pub indexed: usize,
+    pub already_indexed: usize,
+    /// Files skipped because they failed in an earlier run.
+    pub skipped_failed: usize,
+    pub failed: usize,
+    pub failed_by_reason: BTreeMap<&'static str, usize>,
+    pub retry_later: usize,
+    pub conflicts: usize,
+    pub faces: usize,
+    pub pets_indexed: usize,
+    pub clustered_faces: usize,
+    pub people_updated: usize,
+    pub people_conflicts: usize,
+    pub accelerator: Option<&'static str>,
+    /// Selected files dealt with so far, however they ended.
+    #[serde(skip)]
+    pub settled: usize,
+    /// Failures by the reason `ml status` lists.
+    #[serde(skip)]
+    reasons: BTreeMap<String, usize>,
+    /// Tools that would have converted files that failed.
+    #[serde(skip)]
+    missing_tools: BTreeSet<&'static str>,
+}
+
+impl MlIndexView {
+    /// Notes what ran the models for an indexed file.
+    pub fn used(&mut self, coreml: bool, webgpu: bool) {
+        let ran = if coreml {
+            "coreml"
+        } else if webgpu {
+            "webgpu"
+        } else {
+            "cpu"
+        };
+        if self.accelerator.is_none_or(|seen| seen == "cpu") {
+            self.accelerator = Some(ran);
+        }
+    }
+
+    pub fn failed(&mut self, failure: &PermanentFailure, reason: String) {
+        self.failed += 1;
+        *self.failed_by_reason.entry(failure.category()).or_default() += 1;
+        *self.reasons.entry(reason).or_default() += 1;
+        if let Some(tool) = failure.missing_tool() {
+            self.missing_tools.insert(tool.binary_name());
+        }
     }
 }
 
@@ -953,6 +1018,90 @@ pub fn ml_status(status: &MlStatusView, as_json: bool) -> Result<()> {
     stdout.flush()?;
     if shown < status.failures.len() {
         eprintln!("Showing the first {shown} failed files; use --json to see all.");
+    }
+    Ok(())
+}
+
+pub fn ml_index(view: &MlIndexView, as_json: bool) -> Result<()> {
+    if as_json {
+        return json(view);
+    }
+    let mut stdout = std::io::stdout().lock();
+    ml_index_summary(&mut stdout, view)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+pub fn ml_index_summary(out: &mut impl Write, view: &MlIndexView) -> Result<()> {
+    let files = |n| count(n, "file", "files");
+    if view.indexed > 0 {
+        let ran = match view.accelerator {
+            Some("coreml") => " with CoreML",
+            Some("webgpu") => " with WebGPU",
+            _ => " on the CPU",
+        };
+        writeln!(
+            out,
+            "Indexed {}{ran}, finding {}.",
+            files(view.indexed),
+            count(view.faces, "face", "faces")
+        )?;
+    } else if view.selected > 0 {
+        writeln!(out, "Indexed no files.")?;
+    }
+    writeln!(out, "Already indexed: {}.", files(view.already_indexed))?;
+    if view.failed > 0 {
+        let reasons = view
+            .reasons
+            .iter()
+            .map(|(reason, n)| format!("{n} {}", escape_controls(reason)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "Failed: {} ({reasons}).", files(view.failed))?;
+    }
+    if view.skipped_failed > 0 {
+        writeln!(
+            out,
+            "Skipped {} that failed before; use --retry-failed to try them again.",
+            files(view.skipped_failed)
+        )?;
+    }
+    if view.retry_later > 0 {
+        writeln!(
+            out,
+            "To try again in a later run: {}.",
+            files(view.retry_later)
+        )?;
+    }
+    if view.conflicts > 0 {
+        writeln!(
+            out,
+            "Indexed by another device at the same time: {}.",
+            files(view.conflicts)
+        )?;
+    }
+    if view.pets_indexed > 0 {
+        writeln!(out, "Pets indexed: {}.", files(view.pets_indexed))?;
+    }
+    if view.people_updated > 0 {
+        writeln!(
+            out,
+            "Added new faces to {}.",
+            count(view.people_updated, "named person", "named people")
+        )?;
+    }
+    if view.people_conflicts > 0 {
+        writeln!(
+            out,
+            "{} changed elsewhere meanwhile; run again to update them.",
+            count(view.people_conflicts, "named person", "named people")
+        )?;
+    }
+    for tool in &view.missing_tools {
+        writeln!(
+            out,
+            "Install {tool} to index camera RAW, HEIC and similar files."
+        )?;
     }
     Ok(())
 }

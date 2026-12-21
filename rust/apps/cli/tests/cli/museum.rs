@@ -1549,7 +1549,28 @@ async fn upload_reader(
     owner: &AuthenticatedAccount,
     album: i64,
     collection_key: &Key,
+    original: impl std::io::Read,
+    metadata: Value,
+) -> (i64, Key) {
+    upload_with_thumbnail(
+        origin,
+        owner,
+        album,
+        collection_key,
+        original,
+        b"thumbnail",
+        metadata,
+    )
+    .await
+}
+
+async fn upload_with_thumbnail(
+    origin: &str,
+    owner: &AuthenticatedAccount,
+    album: i64,
+    collection_key: &Key,
     mut original: impl std::io::Read,
+    thumbnail: &[u8],
     metadata: Value,
 ) -> (i64, Key) {
     let client = reqwest::Client::new();
@@ -1560,7 +1581,7 @@ async fn upload_reader(
     let header = stream::encrypt_file(&mut original, &mut encrypted, &key).unwrap();
     let (mut encrypted, checksum) = encrypted.finalize();
     std::io::Seek::rewind(&mut encrypted).unwrap();
-    let thumbnail = blob::encrypt(b"thumbnail", &key).unwrap();
+    let thumbnail = blob::encrypt(thumbnail, &key).unwrap();
     let mut object_keys = Vec::new();
     let mut thumbnail_checksum = Md5Writer::new(std::io::sink());
     thumbnail_checksum

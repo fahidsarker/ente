@@ -22,7 +22,11 @@ pub struct RemovalGuard {
 
 pub fn open_account(selected: Option<&str>, create: bool) -> Result<(Account, LockedAccountHome)> {
     let state = State::load()?;
-    let id = state.accounts[state.resolve(selected)?].storage_id;
+    open_account_id(state.accounts[state.resolve(selected)?].storage_id, create)
+}
+
+/// Opens the account with storage ID `id`, as [`open_account`] does.
+pub fn open_account_id(id: Uuid, create: bool) -> Result<(Account, LockedAccountHome)> {
     let home = lock_account(id, create)?;
     let Some(account) = State::load()?
         .accounts
@@ -36,6 +40,25 @@ pub fn open_account(selected: Option<&str>, create: bool) -> Result<(Account, Lo
         self::create(&home.path)?;
     }
     Ok((account, home))
+}
+
+/// Refuses a second `ml index` for the account while one runs, instead of
+/// waiting for its account lock. Taken before the account lock; returns the
+/// account it is for.
+pub fn lock_ml(selected: Option<&str>) -> Result<(File, Uuid)> {
+    let state = State::load()?;
+    let id = state.accounts[state.resolve(selected)?].storage_id;
+    let accounts = application_home()?.join("accounts");
+    create(&accounts)?;
+    let lock = open_lock(&accounts.join(format!("{id}.ml.lock")))
+        .context("cannot open the machine learning lock")?;
+    match lock.try_lock() {
+        Ok(()) => Ok((lock, id)),
+        Err(fs::TryLockError::WouldBlock) => {
+            bail!("ente photos ml index is already running for this account; wait for it to finish")
+        }
+        Err(fs::TryLockError::Error(error)) => Err(error).context("cannot lock machine learning"),
+    }
 }
 
 pub fn application_home() -> Result<PathBuf> {
@@ -131,7 +154,7 @@ impl RemovalGuard {
             return Err(error.into());
         }
         // The vault must exclude this account before its lock is unlinked.
-        for extension in ["use.lock", "lock"] {
+        for extension in ["use.lock", "ml.lock", "lock"] {
             if let Err(error) = fs::remove_file(self.home.path.with_extension(extension))
                 && error.kind() != io::ErrorKind::NotFound
             {

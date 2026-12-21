@@ -9,6 +9,8 @@ name = "ente"
 path = "src/main.rs"
 
 [features]
+# Tests that download and run the real machine learning models.
+ml-assets = []
 museum = []
 
 [dependencies]
@@ -26,6 +28,7 @@ ente-location.workspace = true
 ente-paste.workspace = true
 ente-photos.workspace = true
 ente-photos-export.workspace = true
+ente-photos-ml.workspace = true
 ente-photos-upload.workspace = true
 env_logger.workspace = true
 indicatif.workspace = true

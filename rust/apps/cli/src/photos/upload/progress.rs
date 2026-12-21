@@ -12,6 +12,8 @@ use std::{
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
 
+use super::log::Bar;
+
 /// How often lines are printed when stderr isn't a terminal.
 const LINE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -54,25 +56,6 @@ impl Progress {
         }
     }
 
-    /// Prints a line on stderr, above the bar.
-    pub fn println(&self, line: &str) {
-        self.suspend(&mut || eprintln!("{line}"));
-    }
-
-    /// Runs `print`, which writes to stderr, with the bar out of the way.
-    pub fn suspend(&self, print: &mut dyn FnMut()) {
-        if self.lines.is_some() {
-            print();
-        } else {
-            self.bar.suspend(print);
-        }
-    }
-
-    /// Takes the bar away, for the summary.
-    pub fn finish(&self) {
-        self.bar.finish_and_clear();
-    }
-
     fn add(&self, bytes: u64) {
         if bytes > 0 {
             self.bar.inc(bytes);
@@ -102,6 +85,20 @@ impl Progress {
                 )
             );
         }
+    }
+}
+
+impl Bar for Progress {
+    fn suspend(&self, print: &mut dyn FnMut()) {
+        if self.lines.is_some() {
+            print();
+        } else {
+            self.bar.suspend(print);
+        }
+    }
+
+    fn finish(&self) {
+        self.bar.finish_and_clear();
     }
 }
 

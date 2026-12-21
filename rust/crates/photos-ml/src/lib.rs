@@ -11,6 +11,7 @@ pub mod search;
 pub mod select;
 pub mod source;
 
+pub use ente_assets::{AssetDownloadProgress, download::CancellationToken};
 pub use runtime::{
     ArchiveFormat, ClipTextRuntime, Error, ORT_ARCHIVES, ORT_VERSION, OrtArchive, Result, Runtime,
     Selection,

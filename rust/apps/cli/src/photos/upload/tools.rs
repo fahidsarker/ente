@@ -55,7 +55,12 @@ impl InstalledTools {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn run(&self, program: &str, args: &[OsString], timeout: Duration) -> io::Result<Vec<u8>> {
+    pub(in crate::photos) fn run(
+        &self,
+        program: &str,
+        args: &[OsString],
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
         // Files, unlike pipes, can't fill up and block the tool.
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;

@@ -4,6 +4,7 @@ mod export;
 mod memories;
 pub mod ml;
 mod ml_export;
+mod ml_index;
 mod ml_status;
 mod pending;
 pub mod people;
@@ -42,6 +43,13 @@ use crate::{
 use replica::Replica;
 
 pub async fn run(command: PhotosCommand, selected: Option<&str>, options: &Options) -> Result<()> {
+    if let PhotosCommand::Ml {
+        album,
+        command: MlCommand::Index(args),
+    } = &command
+    {
+        return ml_index::run(args, album.as_deref(), selected, options).await;
+    }
     let PhotosCommand::Upload(args) = &command else {
         return run_command(command, selected, options, None).await;
     };
@@ -695,7 +703,7 @@ async fn ml_command(
         MlCommand::Status => {
             ml_status::run(album_id, incomplete, cache, session, replica, options).await
         }
-        MlCommand::Enable | MlCommand::Disable => unreachable!(),
+        MlCommand::Index(_) | MlCommand::Enable | MlCommand::Disable => unreachable!(),
     }
 }
 

@@ -1,6 +1,6 @@
-//! Where an upload reports to: stderr, kept clear of the progress bar, and the
-//! file `--log FILE` names, which gets the plan, what became of each file, and
-//! how the run ended, one timestamped line each.
+//! Where an upload or `ml index` reports to: stderr, kept clear of the
+//! progress bar, and the file `--log FILE` names, which gets the plan, what
+//! became of each file, and how the run ended, one timestamped line each.
 
 use std::{
     fs::{File, OpenOptions},
@@ -16,15 +16,22 @@ use anyhow::{Context, Result};
 use chrono::Local;
 use log::{Level, Metadata, Record};
 
-use super::progress::Progress;
 use crate::logging::Sink;
 
+/// What a run draws on stderr, such as a progress bar.
+pub trait Bar: Send + Sync {
+    /// Runs `print`, which writes to stderr, with the bar out of the way.
+    fn suspend(&self, print: &mut dyn FnMut());
+    /// Takes the bar away, for the summary.
+    fn finish(&self);
+}
+
 /// The `--log` file. Runs add to the end of it.
-pub struct UploadLog {
+pub struct LogFile {
     file: Mutex<LineWriter<File>>,
 }
 
-impl UploadLog {
+impl LogFile {
     pub fn open(path: &Path) -> Result<Self> {
         let file = OpenOptions::new()
             .create(true)
@@ -48,14 +55,14 @@ impl UploadLog {
 }
 
 pub struct Report {
-    log: Option<UploadLog>,
-    progress: OnceLock<Arc<Progress>>,
+    log: Option<LogFile>,
+    progress: OnceLock<Arc<dyn Bar>>,
     /// Whether a write to the log failed, which is reported once.
     log_failed: AtomicBool,
 }
 
 impl Report {
-    pub fn new(log: Option<UploadLog>) -> Arc<Self> {
+    pub fn new(log: Option<LogFile>) -> Arc<Self> {
         Arc::new(Self {
             log,
             progress: OnceLock::new(),
@@ -81,7 +88,7 @@ impl Report {
     /// Prints a line on stderr, above the progress bar.
     pub fn eprintln(&self, line: &str) {
         match self.progress.get() {
-            Some(progress) => progress.println(line),
+            Some(progress) => progress.suspend(&mut || eprintln!("{line}")),
             None => eprintln!("{line}"),
         }
     }
@@ -93,12 +100,15 @@ impl Report {
     }
 
     /// Shows `progress` from now on.
-    pub fn show(&self, progress: Arc<Progress>) -> Arc<Progress> {
-        self.progress.get_or_init(|| progress).clone()
+    pub fn show(&self, progress: Arc<dyn Bar>) {
+        _ = self.progress.set(progress);
     }
 
-    pub fn progress(&self) -> Option<&Arc<Progress>> {
-        self.progress.get()
+    /// Takes the progress bar away, if there is one.
+    pub fn finish(&self) {
+        if let Some(progress) = self.progress.get() {
+            progress.finish();
+        }
     }
 }
 
@@ -134,10 +144,10 @@ mod tests {
     fn lines_are_timestamped_and_appended() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("upload.log");
-        let report = Report::new(Some(UploadLog::open(&path)?));
+        let report = Report::new(Some(LogFile::open(&path)?));
         report.log("first\nsecond");
         drop(report);
-        let report = Report::new(Some(UploadLog::open(&path)?));
+        let report = Report::new(Some(LogFile::open(&path)?));
         report.log("third");
 
         let text = std::fs::read_to_string(&path)?;
@@ -158,7 +168,7 @@ mod tests {
         let wants = |report: &Report, level, target| {
             report.wants(&Metadata::builder().level(level).target(target).build())
         };
-        let report = Report::new(Some(UploadLog::open(&path)?));
+        let report = Report::new(Some(LogFile::open(&path)?));
         assert!(wants(&report, Level::Info, "ente_photos_upload::live"));
         assert!(wants(&report, Level::Warn, "ente_photos_upload::takeout"));
         assert!(!wants(&report, Level::Debug, "ente_photos_upload::live"));
@@ -179,9 +189,7 @@ mod tests {
     #[test]
     fn opening_a_folder_fails() -> Result<()> {
         let folder = tempfile::tempdir()?;
-        let error = UploadLog::open(folder.path())
-            .err()
-            .map(|e| format!("{e:#}"));
+        let error = LogFile::open(folder.path()).err().map(|e| format!("{e:#}"));
         assert!(
             error
                 .as_deref()

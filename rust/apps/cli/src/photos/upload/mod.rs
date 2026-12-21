@@ -1,8 +1,8 @@
 mod ledger;
-mod log;
+pub mod log;
 mod progress;
 mod scan;
-mod tools;
+pub mod tools;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -51,8 +51,8 @@ use crate::{
 
 use super::replica::Replica;
 pub use ledger::SCHEMA;
+use log::LogFile;
 pub use log::Report;
-use log::UploadLog;
 use progress::{ItemProgress, Progress};
 use scan::FoundFile;
 use tools::InstalledTools;
@@ -162,7 +162,7 @@ impl Started {
         let log = match &args.log {
             Some(path) => {
                 check_log_path(path, args)?;
-                Some(UploadLog::open(path)?)
+                Some(LogFile::open(path)?)
             }
             None => None,
         };
@@ -396,9 +396,7 @@ pub async fn run(
             report: report.clone(),
         };
         let run = uploader.run(pending, &mut db, &mut view).await;
-        if let Some(progress) = report.progress() {
-            progress.finish();
-        }
+        report.finish();
         stopped = run?;
         view.files.favorited = favorites.added();
     }
@@ -701,7 +699,7 @@ impl Uploader {
     ) -> Result<Option<Stop>> {
         let bytes = pending.iter().map(Pending::size).sum();
         let progress = Arc::new(Progress::new(pending.len(), bytes));
-        let progress = self.report.show(progress);
+        self.report.show(progress.clone());
         let (send_interrupt, mut interrupt) = watch::channel(false);
         let installed = self.installed.clone();
         let report = self.report.clone();
@@ -709,9 +707,7 @@ impl Uploader {
             while tokio::signal::ctrl_c().await.is_ok() {
                 if send_interrupt.send_replace(true) {
                     installed.stop();
-                    if let Some(progress) = report.progress() {
-                        progress.finish();
-                    }
+                    report.finish();
                     report.both(&format!("Error: {}", Stop::Interrupted.message()));
                     std::process::exit(1);
                 }
@@ -1151,7 +1147,7 @@ mod tests {
             installed: Arc::default(),
             collections: Vec::new(),
             jobs: 1,
-            report: Report::new(Some(UploadLog::open(&folder.path().join("log")).unwrap())),
+            report: Report::new(Some(LogFile::open(&folder.path().join("log")).unwrap())),
         };
         let mut view = UploadView {
             dry_run: false,
