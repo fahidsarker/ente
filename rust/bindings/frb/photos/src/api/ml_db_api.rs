@@ -676,6 +676,7 @@ impl MlStore {
             existing: remote_json.as_deref(),
             client: &client,
             flags,
+            last_updated_at: None,
         };
         ml_commit::commit(session.as_ref(), &self.inner, &analysis.indexed, &upload).await?;
         Ok(analysis.into())

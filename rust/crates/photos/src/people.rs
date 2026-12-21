@@ -1,13 +1,16 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::ops::Range;
 
 use ente_core::crypto::{self, Header, Key, Nonce, SecretVec, blob, secretbox};
 use ente_core::{Session, b64, http};
+use flate2::Compression;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Number, Value};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
+use serde_json::{Map, Number, Value, json};
 
 use crate::ml_db::try_file_id_from_face_id;
 
@@ -22,6 +25,8 @@ pub enum Error {
     Crypto(#[from] crypto::Error),
     #[error(transparent)]
     Base64(#[from] b64::DecodeError),
+    #[error("person data could not be compressed: {0}")]
+    Compress(std::io::Error),
     #[error("person data could not be decompressed: {0}")]
     Decompress(std::io::Error),
     #[error("person data is not valid: {0}")]
@@ -30,6 +35,14 @@ pub enum Error {
     MissingKey,
     #[error("invalid people diff: {0}")]
     InvalidDiff(&'static str),
+    #[error("person {0} was updated by another client")]
+    Conflict(String),
+}
+
+impl Error {
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -59,7 +72,7 @@ pub struct Person {
     pub manually_assigned: Vec<i64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cluster {
     pub id: String,
     #[serde(rename = "faces")]
@@ -188,6 +201,49 @@ pub fn file_people<'a>(
         }
     }
     by_file
+}
+
+pub fn update_assigned(
+    raw_json: &str,
+    clusters: &[Cluster],
+    manually_assigned: &[i64],
+) -> Result<String> {
+    let mut object: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw_json)?;
+    object.insert("assigned".to_owned(), to_raw_value(clusters)?);
+    object.insert(
+        "manuallyAssigned".to_owned(),
+        to_raw_value(manually_assigned)?,
+    );
+    Ok(serde_json::to_string(&object)?)
+}
+
+pub async fn put(session: &Session, id: &str, data: &str, expected_updated_at: i64) -> Result<()> {
+    let key = fetch_key(session).await?.ok_or(Error::MissingKey)?;
+    let (encrypted_data, header) = encrypt(data, &key)?;
+    let body = json!({
+        "id": id,
+        "type": ENTITY_TYPE,
+        "encryptedData": encrypted_data,
+        "header": header,
+        "expectedUpdatedAt": expected_updated_at,
+    });
+    let result = http::retry(|| async {
+        session
+            .api
+            .put("/user-entity/entity")
+            .json(&body)
+            .send()
+            .await?
+            .error_for_code()
+            .await?;
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.status_code() == Some(409) => Err(Error::Conflict(id.to_owned())),
+        Err(error) => Err(Error::Http(error)),
+    }
 }
 
 pub async fn diff(session: &Session, since: i64) -> Result<Page> {
@@ -377,6 +433,19 @@ fn next_cursor(entities: &[Entity], since: i64, has_more: bool) -> Result<i64> {
         ));
     }
     Ok(newest - 1)
+}
+
+fn encrypt(data: &str, key: &Key) -> Result<(String, String)> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(data.as_bytes())
+        .map_err(Error::Compress)?;
+    let compressed = encoder.finish().map_err(Error::Compress)?;
+    let encrypted = blob::encrypt(&compressed, key)?;
+    Ok((
+        b64::encode(&encrypted.encrypted_data),
+        b64::encode(encrypted.decryption_header.as_bytes()),
+    ))
 }
 
 fn decrypt(entity: &Entity, key: &Key) -> Result<String> {
@@ -815,5 +884,131 @@ mod tests {
             page(vec![plain], 0, Some(&key)),
             Err(Error::Decompress(_))
         ));
+    }
+
+    #[test]
+    fn update_assigned_replaces_assigned_and_manual_while_preserving_unknown_keys() {
+        let raw = r#"{"name":"Ada","isHidden":false,"avatarFaceID":"10_a","extra":{"nested":1.50},"assigned":[{"id":"old","faces":["1_a"]}],"manuallyAssigned":[99]}"#;
+        let clusters = vec![
+            Cluster {
+                id: "c1".to_owned(),
+                face_ids: vec!["10_a".to_owned(), "11_b".to_owned()],
+            },
+            Cluster {
+                id: "c2".to_owned(),
+                face_ids: vec!["12_c".to_owned()],
+            },
+        ];
+
+        let updated = update_assigned(raw, &clusters, &[14]).unwrap();
+
+        assert!(updated.contains(r#""extra":{"nested":1.50}"#));
+        assert!(updated.contains(r#""avatarFaceID":"10_a""#));
+        let parsed = Person::from_json(&updated).unwrap();
+        assert_eq!(parsed.name, "Ada");
+        assert!(!parsed.hidden);
+        assert_eq!(parsed.clusters, clusters);
+        assert_eq!(parsed.manually_assigned, [14]);
+
+        let cleared = update_assigned(r#"{"name":"Ada"}"#, &[], &[]).unwrap();
+        let value: Value = serde_json::from_str(&cleared).unwrap();
+        assert_eq!(value["assigned"], json!([]));
+        assert_eq!(value["manuallyAssigned"], json!([]));
+        assert_eq!(value["name"], json!("Ada"));
+
+        for invalid in ["[]", "null", "\"Ada\"", "{"] {
+            assert!(matches!(
+                update_assigned(invalid, &[], &[]),
+                Err(Error::Json(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn put_encrypts_with_cgroup_key_and_writes_entity() {
+        use std::sync::{Arc, Mutex};
+
+        use mockito::{Matcher, Server};
+
+        let mut server = Server::new_async().await;
+        let session = crate::ml_data::tests::session(server.url());
+        let entity_key = Key::generate();
+        let wrapped = secretbox::encrypt(entity_key.as_bytes(), &session.master_key);
+
+        let key_mock = server
+            .mock("GET", "/user-entity/key")
+            .match_query(Matcher::UrlEncoded("type".into(), "cgroup".into()))
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "encryptedKey": b64::encode(&wrapped.encrypted_data),
+                    "header": b64::encode(wrapped.nonce.as_bytes()),
+                })
+                .to_string(),
+            )
+            .expect(2)
+            .create_async()
+            .await;
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let body_slot = Arc::clone(&captured);
+        let put_mock = server
+            .mock("PUT", "/user-entity/entity")
+            .match_body(Matcher::PartialJson(json!({
+                "id": "p1",
+                "type": "cgroup",
+                "expectedUpdatedAt": 42,
+            })))
+            .with_body_from_request(move |request| {
+                *body_slot.lock().unwrap() = request.body().unwrap().clone();
+                Vec::new()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let payload = r#"{"name":"Ada","assigned":[{"id":"c1","faces":["1_a"]}],"manuallyAssigned":[],"extra":true}"#;
+        put(&session, "p1", payload, 42).await.unwrap();
+
+        put_mock.assert_async().await;
+        let sent: Value = serde_json::from_slice(&captured.lock().unwrap()).unwrap();
+        let entity = Entity {
+            id: sent["id"].as_str().unwrap().to_owned(),
+            encrypted_data: Some(sent["encryptedData"].as_str().unwrap().to_owned()),
+            header: Some(sent["header"].as_str().unwrap().to_owned()),
+            is_deleted: false,
+            updated_at: 10,
+        };
+        assert_eq!(decrypt(&entity, &entity_key).unwrap(), payload);
+
+        let conflict = server
+            .mock("PUT", "/user-entity/entity")
+            .match_body(Matcher::PartialJson(json!({
+                "id": "p1",
+                "type": "cgroup",
+                "expectedUpdatedAt": 41,
+            })))
+            .with_status(409)
+            .expect(1)
+            .create_async()
+            .await;
+        let error = put(&session, "p1", payload, 41).await.unwrap_err();
+        assert!(matches!(error, Error::Conflict(ref id) if id == "p1"));
+        assert!(error.is_conflict());
+        conflict.assert_async().await;
+        key_mock.assert_async().await;
+
+        let missing_key = server
+            .mock("GET", "/user-entity/key")
+            .match_query(Matcher::UrlEncoded("type".into(), "cgroup".into()))
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
+        assert!(matches!(
+            put(&session, "p1", payload, 42).await,
+            Err(Error::MissingKey)
+        ));
+        missing_key.assert_async().await;
     }
 }

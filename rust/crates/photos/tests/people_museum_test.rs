@@ -24,9 +24,9 @@ async fn run(museum: &Museum) -> TestResult {
     let owner = session(endpoint, "people-owner").await?;
 
     assert!(!ml_consent::granted(&owner).await?);
-    set_flag(&owner, "faceSearchEnabled", "true").await?;
+    ml_consent::set(&owner, true).await?;
     assert!(ml_consent::granted(&owner).await?);
-    set_flag(&owner, "faceSearchEnabled", "false").await?;
+    ml_consent::set(&owner, false).await?;
     assert!(!ml_consent::granted(&owner).await?);
 
     let empty = people::diff(&owner, 0).await?;
@@ -44,6 +44,7 @@ async fn run(museum: &Museum) -> TestResult {
             "assigned": [{"id": "c1", "faces": ["101_a", "102_a", "103_a"]}],
             "rejectedFaceIDs": ["103_a"],
             "manuallyAssigned": [104],
+            "avatarFaceID": "101_a",
         }),
     )
     .await?;
@@ -71,6 +72,39 @@ async fn run(museum: &Museum) -> TestResult {
     let caught_up = people::diff(&owner, page.cursor).await?;
     assert!(caught_up.updated.is_empty() && caught_up.deleted.is_empty());
     assert_eq!(caught_up.cursor, page.cursor);
+
+    let updated_json = people::update_assigned(
+        &remote.data,
+        &[people::Cluster {
+            id: "c1".to_owned(),
+            face_ids: vec![
+                "101_a".to_owned(),
+                "102_a".to_owned(),
+                "103_a".to_owned(),
+                "104_a".to_owned(),
+            ],
+        }],
+        &[],
+    )?;
+    people::put(&owner, &ada, &updated_json, remote.updated_at).await?;
+    let refreshed = people::diff(&owner, page.cursor).await?;
+    assert_eq!(refreshed.updated.len(), 1);
+    assert_eq!(refreshed.updated[0].id, ada);
+    assert!(refreshed.updated[0].updated_at > remote.updated_at);
+    let raw: Value = serde_json::from_str(&refreshed.updated[0].data)?;
+    assert_eq!(raw["avatarFaceID"], json!("101_a"));
+    let updated_person = people::Person::from_json(&refreshed.updated[0].data)?;
+    assert_eq!(updated_person.name, "Ada");
+    assert_eq!(updated_person.file_ids(), BTreeSet::from([101, 102, 104]));
+    assert!(updated_person.manually_assigned.is_empty());
+
+    let stale_json = people::update_assigned(&remote.data, &[], &[999])?;
+    let conflict = people::put(&owner, &ada, &stale_json, remote.updated_at)
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, people::Error::Conflict(ref id) if id == &ada));
+    let after_conflict = people::diff(&owner, refreshed.cursor).await?;
+    assert!(after_conflict.updated.is_empty());
 
     following_the_cursor_keeps_rows_tied_across_a_page_boundary(museum).await
 }
@@ -125,18 +159,6 @@ async fn session(endpoint: &str, prefix: &str) -> TestResult<Session> {
         SecretKey::try_from_slice(&account.secret_key)?,
         None,
     )?)
-}
-
-async fn set_flag(session: &Session, key: &str, value: &str) -> TestResult {
-    session
-        .api
-        .post("/remote-store/update")
-        .json(&json!({"key": key, "value": value}))
-        .send()
-        .await?
-        .error_for_code()
-        .await?;
-    Ok(())
 }
 
 async fn create_key(session: &Session, key: &Key) -> TestResult {

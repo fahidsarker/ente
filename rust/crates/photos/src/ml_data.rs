@@ -8,8 +8,8 @@ use ente_core::{Session, b64, http};
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
-use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Number, Value, json};
 
@@ -52,6 +52,14 @@ pub enum Error {
     TooManyFiles(usize),
     #[error("the file key is not available")]
     MissingKey,
+    #[error("ML data for file {0} was updated by another client")]
+    Conflict(i64),
+}
+
+impl Error {
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -82,6 +90,8 @@ pub struct Fetched {
 pub struct Sealed {
     #[serde(rename = "fileID")]
     pub file_id: i64,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
     encrypted_data: String,
     decryption_header: String,
 }
@@ -122,25 +132,49 @@ pub async fn fetch(session: &Session, file_ids: &[i64]) -> Result<Fetched> {
     Ok(http::retry(|| request(session, &file_ids)).await?)
 }
 
-pub async fn put(session: &Session, file_id: i64, key: &Key, json: &[u8]) -> Result<()> {
+pub async fn put(
+    session: &Session,
+    file_id: i64,
+    key: &Key,
+    json: &[u8],
+    last_updated_at: Option<i64>,
+) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PutRequest<'a> {
+        #[serde(rename = "fileID")]
+        file_id: i64,
+        #[serde(rename = "type")]
+        data_type: &'static str,
+        encrypted_data: &'a str,
+        decryption_header: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_updated_at: Option<i64>,
+    }
+
     if json.len() > MAX_DATA_BYTES {
         return Err(Error::TooLarge);
     }
     let sealed = Sealed::seal(file_id, key, json)?;
-    session
+    let result = session
         .api
         .put("/files/data")
-        .json(&json!({
-            "fileID": sealed.file_id,
-            "type": DATA_TYPE,
-            "encryptedData": sealed.encrypted_data,
-            "decryptionHeader": sealed.decryption_header,
-        }))
+        .json(&PutRequest {
+            file_id: sealed.file_id,
+            data_type: DATA_TYPE,
+            encrypted_data: &sealed.encrypted_data,
+            decryption_header: &sealed.decryption_header,
+            last_updated_at,
+        })
         .send()
         .await?
         .error_for_code()
-        .await?;
-    Ok(())
+        .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if error.status_code() == Some(409) => Err(Error::Conflict(file_id)),
+        Err(error) => Err(Error::Http(error)),
+    }
 }
 
 fn distinct_ids(file_ids: impl IntoIterator<Item = i64>) -> Result<Vec<i64>> {
@@ -353,12 +387,13 @@ impl Sealed {
         let encrypted = blob::encrypt(&encoder.finish().map_err(Error::Compress)?, key)?;
         Ok(Self {
             file_id,
+            updated_at: None,
             encrypted_data: b64::encode(&encrypted.encrypted_data),
             decryption_header: b64::encode(encrypted.decryption_header.as_bytes()),
         })
     }
 
-    pub(crate) fn open_json(&self, key: &Key) -> Result<Vec<u8>> {
+    pub fn open_json(&self, key: &Key) -> Result<Vec<u8>> {
         let compressed = blob::decrypt(
             &b64::decode(&self.encrypted_data)?,
             &Header::try_from_slice(&b64::decode(&self.decryption_header)?)?,
@@ -740,6 +775,7 @@ pub(crate) mod tests {
         let encrypted = blob::encrypt(payload, key).unwrap();
         Sealed {
             file_id,
+            updated_at: None,
             encrypted_data: b64::encode(&encrypted.encrypted_data),
             decryption_header: b64::encode(encrypted.decryption_header.as_bytes()),
         }
@@ -1238,13 +1274,69 @@ pub(crate) mod tests {
         let (upload, body) = mock_put(&mut server, 7, 1).await;
         let json = br#"{"clip":{"version":1}}"#;
 
-        put(&session, 7, &key, json).await.unwrap();
+        put(&session, 7, &key, json, None).await.unwrap();
 
         upload.assert_async().await;
+        let raw: Value = serde_json::from_slice(&body.lock().unwrap()).unwrap();
+        assert!(raw.get("lastUpdatedAt").is_none());
         let sealed = uploaded(&body);
         assert_eq!(sealed.file_id, 7);
         assert_eq!(sealed.open_json(&key).unwrap(), json);
         assert!(sealed.open_json(&Key::generate()).is_err());
+    }
+
+    #[tokio::test]
+    async fn put_sends_last_updated_at_and_classifies_conflicts() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let key = Key::generate();
+        let json = br#"{"clip":{"version":1}}"#;
+
+        let create = server
+            .mock("PUT", "/files/data")
+            .match_body(Matcher::PartialJson(
+                json!({"fileID": 7, "type": "mldata", "lastUpdatedAt": 0}),
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        put(&session, 7, &key, json, Some(0)).await.unwrap();
+        create.assert_async().await;
+
+        let update = server
+            .mock("PUT", "/files/data")
+            .match_body(Matcher::PartialJson(
+                json!({"fileID": 7, "type": "mldata", "lastUpdatedAt": 42}),
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        put(&session, 7, &key, json, Some(42)).await.unwrap();
+        update.assert_async().await;
+
+        let api_conflict = server
+            .mock("PUT", "/files/data")
+            .with_status(409)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"code":"INVALID_VERSION","message":"version mismatch"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let error = put(&session, 7, &key, json, Some(42)).await.unwrap_err();
+        assert!(matches!(error, Error::Conflict(7)));
+        assert!(error.is_conflict());
+        api_conflict.assert_async().await;
+
+        let bare_conflict = server
+            .mock("PUT", "/files/data")
+            .with_status(409)
+            .expect(1)
+            .create_async()
+            .await;
+        let error = put(&session, 8, &key, json, Some(0)).await.unwrap_err();
+        assert!(matches!(error, Error::Conflict(8)));
+        assert!(error.is_conflict());
+        bare_conflict.assert_async().await;
     }
 
     #[tokio::test]
@@ -1254,10 +1346,10 @@ pub(crate) mod tests {
         let key = Key::generate();
         let (upload, _) = mock_put(&mut server, 7, 1).await;
 
-        put(&session, 7, &key, &vec![b' '; MAX_DATA_BYTES])
+        put(&session, 7, &key, &vec![b' '; MAX_DATA_BYTES], None)
             .await
             .unwrap();
-        let refused = put(&session, 7, &key, &vec![b' '; MAX_DATA_BYTES + 1]).await;
+        let refused = put(&session, 7, &key, &vec![b' '; MAX_DATA_BYTES + 1], None).await;
 
         assert!(matches!(refused, Err(Error::TooLarge)));
         upload.assert_async().await;
@@ -1530,8 +1622,12 @@ pub(crate) mod tests {
 
         let repeated: Vec<i64> = distinct.iter().copied().chain([1, 200]).collect();
         let fetched = fetch(&session, &repeated).await.unwrap();
-        let found: Vec<i64> = fetched.found.iter().map(|sealed| sealed.file_id).collect();
-        assert_eq!(found, [1]);
+        let found: Vec<(i64, Option<i64>)> = fetched
+            .found
+            .iter()
+            .map(|sealed| (sealed.file_id, sealed.updated_at))
+            .collect();
+        assert_eq!(found, [(1, Some(3))]);
         assert_eq!(fetched.missing, [2]);
         assert_eq!(fetched.failed, [3]);
 

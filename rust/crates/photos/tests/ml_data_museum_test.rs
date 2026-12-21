@@ -40,8 +40,20 @@ async fn run(museum: &Museum) -> TestResult {
         indexed,
         &indexed_key,
         first.to_string().as_bytes(),
+        Some(0),
     )
     .await?;
+    let create_conflict = ml_data::put(
+        &session,
+        indexed,
+        &indexed_key,
+        first.to_string().as_bytes(),
+        Some(0),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(create_conflict, ml_data::Error::Conflict(id) if id == indexed));
+
     let page = ml_data::diff(&session, 0).await?;
     assert!(!page.has_more);
     let [change] = page.changes.as_slice() else {
@@ -58,6 +70,7 @@ async fn run(museum: &Museum) -> TestResult {
         panic!("expected one sealed entry, got {}", fetched.found.len());
     };
     assert_eq!(sealed.file_id, indexed);
+    assert_eq!(sealed.updated_at, Some(change.updated_at));
     let data = sealed.open(&indexed_key)?;
     assert_eq!(
         data,
@@ -73,7 +86,24 @@ async fn run(museum: &Museum) -> TestResult {
     assert!(store.contains(Index::Clip, &indexed.to_string())?);
 
     let second = ml_json(indexed, "second").to_string();
-    ml_data::put(&session, indexed, &indexed_key, second.as_bytes()).await?;
+    ml_data::put(
+        &session,
+        indexed,
+        &indexed_key,
+        second.as_bytes(),
+        sealed.updated_at,
+    )
+    .await?;
+    let stale_conflict = ml_data::put(
+        &session,
+        indexed,
+        &indexed_key,
+        second.as_bytes(),
+        sealed.updated_at,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(stale_conflict, ml_data::Error::Conflict(id) if id == indexed));
     let next = ml_data::diff(&session, page.cursor).await?;
     let changed: Vec<i64> = next.changes.iter().map(|change| change.file_id).collect();
     assert_eq!(changed, [indexed]);
@@ -211,6 +241,7 @@ async fn run(museum: &Museum) -> TestResult {
         clip_later,
         &clip_later_key,
         faces_only.to_string().as_bytes(),
+        None,
     )
     .await?;
     let wanted = [Wanted {
@@ -411,6 +442,7 @@ fn upload<'a>(key: &'a Key, existing: Option<&'a [u8]>) -> Upload<'a> {
         existing,
         client: "ente-photos-ml-commit-e2e",
         flags: 1,
+        last_updated_at: None,
     }
 }
 

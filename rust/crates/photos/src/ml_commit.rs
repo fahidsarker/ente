@@ -34,6 +34,7 @@ pub struct Upload<'a> {
     pub existing: Option<&'a [u8]>,
     pub client: &'a str,
     pub flags: i64,
+    pub last_updated_at: Option<i64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,7 +67,14 @@ pub async fn commit(
 ) -> Result<()> {
     let json = indexed.remote_json(upload)?;
     let data = indexed.read_back(&json)?;
-    ml_data::put(session, indexed.file_id, upload.key, &json).await?;
+    ml_data::put(
+        session,
+        indexed.file_id,
+        upload.key,
+        &json,
+        upload.last_updated_at,
+    )
+    .await?;
     store.put_ml_data(&[data])?;
     Ok(())
 }
@@ -263,6 +271,7 @@ mod tests {
             existing,
             client: CLIENT,
             flags: 3,
+            last_updated_at: None,
         }
     }
 
@@ -608,6 +617,42 @@ mod tests {
         ));
         assert!(matches!(incomplete, Err(Error::Missing("clip"))));
         put.assert_async().await;
+        assert_eq!(stored(&store), (Vec::new(), Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn commit_forwards_last_updated_at_and_does_not_store_on_conflict() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let (_directory, store) = temporary_store();
+        let key = Key::generate();
+        let conflict = server
+            .mock("PUT", "/files/data")
+            .match_body(mockito::Matcher::PartialJson(
+                json!({"fileID": 7, "type": "mldata", "lastUpdatedAt": 99}),
+            ))
+            .with_status(409)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"code":"INVALID_VERSION"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let upload = Upload {
+            last_updated_at: Some(99),
+            ..upload(&key, None)
+        };
+        let error = commit(
+            &session,
+            &store,
+            &indexed(Some(vec![face("7_a")]), Some(clip())),
+            &upload,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, Error::Data(ml_data::Error::Conflict(7))));
+        conflict.assert_async().await;
         assert_eq!(stored(&store), (Vec::new(), Vec::new()));
     }
 }

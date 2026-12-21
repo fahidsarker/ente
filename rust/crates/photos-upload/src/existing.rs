@@ -178,6 +178,7 @@ mod tests {
             visibility: None,
             key: Key::from_bytes([u8::try_from(id).unwrap(); 32]),
             header: Header::from_bytes([0; 24]),
+            thumbnail_header: None,
         }
     }
 
