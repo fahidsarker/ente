@@ -3,6 +3,7 @@ mod duplicates;
 mod export;
 mod memories;
 pub mod ml;
+mod ml_cluster;
 mod ml_export;
 mod ml_index;
 mod ml_status;
@@ -78,6 +79,23 @@ async fn run_command(
             let enabled = matches!(command, MlCommand::Enable);
             return set_ml(enabled, album.as_deref(), selected, options).await;
         }
+        PhotosCommand::Ml {
+            ref album,
+            command: MlCommand::Cluster,
+        } => {
+            ensure!(album.is_none(), "--album does not apply to ml cluster");
+            ensure!(
+                !options.offline,
+                "ml cluster requires network access; remove --offline"
+            );
+        }
+        PhotosCommand::People {
+            command: PeopleCommand::Clusters(ref args),
+            ..
+        } => ensure!(
+            args.crop.is_none() || !options.offline,
+            "--crop downloads files; it requires network access"
+        ),
         PhotosCommand::Duplicates { ref command } => duplicates::validate(command, options)?,
         PhotosCommand::Album {
             command: AlbumCommand::Pending { ref command },
@@ -179,7 +197,15 @@ async fn run_command(
             .await
         }
         PhotosCommand::People { album, command } => {
-            person(command, album.as_deref(), &session, &mut replica, options).await
+            person(
+                command,
+                album.as_deref(),
+                cache.as_mut(),
+                &session,
+                &mut replica,
+                options,
+            )
+            .await
         }
         PhotosCommand::Place { album, command } => {
             place(command, album.as_deref(), &session, &mut replica, options).await
@@ -334,7 +360,12 @@ fn consent_purpose(command: &PhotosCommand) -> &'static str {
             command: MlCommand::Status,
             ..
         } => "see machine learning status",
+        PhotosCommand::Ml {
+            command: MlCommand::Cluster,
+            ..
+        } => "cluster faces",
         PhotosCommand::Ml { .. } => "export machine learning data",
+        PhotosCommand::People { .. } => "see people",
         _ if needs_ml(command) => "use Discover",
         _ => "see people",
     }
@@ -346,7 +377,11 @@ fn needs_ml(command: &PhotosCommand) -> bool {
         | PhotosCommand::Similar { .. }
         | PhotosCommand::Ml { .. }
         | PhotosCommand::Memories { .. }
-        | PhotosCommand::Rewind(_) => true,
+        | PhotosCommand::Rewind(_)
+        | PhotosCommand::People {
+            command: PeopleCommand::Clusters(_),
+            ..
+        } => true,
         PhotosCommand::File {
             command: FileCommand::List { query, .. },
             ..
@@ -642,13 +677,24 @@ async fn file(
 async fn person(
     command: PeopleCommand,
     album: Option<&str>,
+    cache: Option<&mut ml::Cache>,
     session: &Session,
     replica: &mut Replica<'_>,
     options: &Options,
 ) -> Result<()> {
     let (album_id, incomplete) = sync_files(album, session, replica, options).await?;
-    let PeopleCommand::List(list) = command;
-    people::list(replica, album_id, incomplete, &list, options.json)
+    match command {
+        PeopleCommand::List(list) => {
+            people::list(replica, album_id, incomplete, &list, options.json)
+        }
+        PeopleCommand::Clusters(args) => {
+            let Some(cache) = cache else { unreachable!() };
+            people::clusters(
+                &args, album_id, incomplete, cache, session, replica, options,
+            )
+            .await
+        }
+    }
 }
 
 async fn discover(
@@ -703,6 +749,7 @@ async fn ml_command(
         MlCommand::Status => {
             ml_status::run(album_id, incomplete, cache, session, replica, options).await
         }
+        MlCommand::Cluster => ml_cluster::run(incomplete, cache, session, replica, options).await,
         MlCommand::Index(_) | MlCommand::Enable | MlCommand::Disable => unreachable!(),
     }
 }

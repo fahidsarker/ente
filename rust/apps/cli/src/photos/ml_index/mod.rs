@@ -3,7 +3,7 @@
 //! faces and adds new faces to the named people.
 
 mod convert;
-mod progress;
+pub(super) mod progress;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -17,7 +17,6 @@ use ente_photos::{ml_consent, ml_data};
 use ente_photos_ml::{
     AssetDownloadProgress, CancellationToken, Runtime, Selection,
     batch::{self, BatchRemoteData},
-    cluster,
     convert::JpegConverter,
     index::{self, FatalError, IndexOptions, NetworkError, Outcome, PermanentFailure},
     runtime,
@@ -34,7 +33,9 @@ use crate::{
 };
 
 use super::{
-    NOT_REMOVED, forget_ml, ml, people,
+    NOT_REMOVED, forget_ml, ml,
+    ml_cluster::{self, Clustered},
+    people,
     replica::Replica,
     sync_files,
     upload::{
@@ -147,9 +148,9 @@ pub async fn run(
 }
 
 /// Owned files to index, and when each file in the library was created.
-struct Library {
+pub(super) struct Library {
     files: Vec<IndexableFile>,
-    creation_times: HashMap<i64, i64>,
+    pub(super) creation_times: HashMap<i64, i64>,
 }
 
 async fn index(
@@ -242,45 +243,29 @@ async fn index(
     }
     let people_error = if stopped.is_none() {
         let interrupted = || *interrupt.borrow();
-        let clustered = async {
+        let mut clustered = Clustered::default();
+        let result = async {
             people::sync(&mut db, &indexer.session, options).await?;
             if interrupted() {
                 return Ok(());
             }
             let people = people::synced(&db, &mut incomplete)?;
-            let clustered =
-                cluster::cluster(cache.store(), &people, &library.creation_times, |step| {
-                    progress.clustering(step.processed_faces, step.total_faces)
-                })
-                .context("cannot cluster faces")?;
-            view.clustered_faces = clustered.newly_clustered_faces;
-            if interrupted() {
-                return Ok(());
-            }
-            let updates = cluster::people_updates(cache.store(), &people)
-                .context("cannot work out the updates to named people")?;
-            // One at a time, so that Ctrl-C sends no more.
-            for update in &updates {
-                if interrupted() {
-                    break;
-                }
-                let applied =
-                    cluster::apply_updates(&indexer.session, std::slice::from_ref(update)).await;
-                view.people_updated += applied.updated.len();
-                view.people_conflicts += applied.conflicts.len();
-                let Some(failed) = applied.failed else {
-                    continue;
-                };
-                bail!(
-                    "cannot update person {}: {:#}",
-                    escape_controls(&failed.person_id),
-                    anyhow::Error::from(failed.error)
-                );
-            }
-            Ok(())
+            ml_cluster::cluster_faces(
+                &cache,
+                &people,
+                &library.creation_times,
+                &indexer.session,
+                &progress,
+                interrupted,
+                &mut clustered,
+            )
+            .await
         };
         // The summary of a long run is shown all the same.
-        let error = clustered.await.err();
+        let error = result.await.err();
+        view.clustered_faces = clustered.clustered_faces;
+        view.people_updated = clustered.people_updated;
+        view.people_conflicts = clustered.people_conflicts;
         if interrupted() {
             stopped = Some(Stop::Interrupted);
         }
@@ -311,7 +296,7 @@ async fn index(
 }
 
 /// Reads the owned files in scope, and the creation time of every file.
-fn library(
+pub(super) fn library(
     replica: &Replica<'_>,
     album_id: Option<i64>,
     user_id: i64,

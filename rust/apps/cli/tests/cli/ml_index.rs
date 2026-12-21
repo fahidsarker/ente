@@ -222,3 +222,58 @@ fn ml_index_index_refuses_a_second_run_for_the_account() {
         "{error}"
     );
 }
+
+#[test]
+fn ml_index_cluster_needs_the_network_and_no_album() {
+    let server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let error = failure(&home.run(&["--offline", "photos", "ml", "cluster"]));
+    assert!(
+        error.contains("ml cluster requires network access; remove --offline"),
+        "{error}"
+    );
+    let error = failure(&home.run(&["photos", "ml", "cluster", "--album", "Trips"]));
+    assert!(
+        error.contains("--album does not apply to ml cluster"),
+        "{error}"
+    );
+    let error = failure(&home.run(&[
+        "--offline",
+        "photos",
+        "people",
+        "clusters",
+        "--crop",
+        "faces",
+    ]));
+    assert!(
+        error.contains("--crop downloads files; it requires network access"),
+        "{error}"
+    );
+    let error = failure(&home.run(&["photos", "people", "clusters", "--limit", "0"]));
+    assert!(error.contains("--limit"), "{error}");
+}
+
+#[test]
+fn ml_index_cluster_and_people_clusters_need_machine_learning_on() {
+    let mut server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    for (command, purpose) in [
+        (&["photos", "ml", "cluster"][..], "cluster faces"),
+        (&["photos", "people", "clusters"][..], "see people"),
+    ] {
+        let directory = seed_ml_directory(&home);
+        let off = consent(&mut server, false, 1);
+        let error = failure(&home.run(command));
+        assert!(
+            error.contains(&format!(
+                "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to {purpose}, or run `ente photos ml enable`"
+            )),
+            "{error}"
+        );
+        assert!(!directory.exists());
+        off.assert();
+        off.remove();
+    }
+}

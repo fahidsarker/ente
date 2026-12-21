@@ -467,6 +467,16 @@ pub async fn apply_updates(session: &Session, updates: &[PersonUpdate]) -> Apply
     outcome
 }
 
+/// The faces the synced people hold, under any cluster ID.
+pub fn assigned_face_ids(people: &[SyncedPerson]) -> HashSet<&str> {
+    people
+        .iter()
+        .flat_map(|entry| &entry.person.clusters)
+        .flat_map(|cluster| &cluster.face_ids)
+        .map(String::as_str)
+        .collect()
+}
+
 /// Returns whether the local store has any clustered faces at all.
 pub fn has_any_clusters(store: &MlStore) -> Result<bool, ClusterError> {
     Ok(!store.db().cluster_id_to_face_count()?.is_empty())
@@ -476,11 +486,14 @@ pub fn has_any_clusters(store: &MlStore) -> Result<bool, ClusterError> {
 /// count descending (tie-broken by file count, newest file ID, then cluster ID).
 ///
 /// Clusters linked to any person in either `store`'s `cluster_person` table or
-/// `people` are excluded.
+/// `people` are excluded, and so are faces `people` hold under another cluster
+/// ID (named in another app since this device clustered). With `files`, only
+/// faces in those files count, as if the library held only them.
 pub fn unnamed_clusters(
     store: &MlStore,
     people: &[SyncedPerson],
     min_faces: usize,
+    files: Option<&HashSet<i64>>,
 ) -> Result<Vec<UnnamedCluster>, ClusterError> {
     let mut assigned: HashSet<String> = store
         .db()
@@ -493,22 +506,29 @@ pub fn unnamed_clusters(
         }
     }
 
+    let assigned_faces = assigned_face_ids(people);
     let mut listed = Vec::new();
     for (cluster_id, face_ids) in store.db().get_all_cluster_id_to_face_ids()? {
-        if assigned.contains(&cluster_id) || face_ids.len() < min_faces {
+        if assigned.contains(&cluster_id) {
             continue;
         }
-        let files: HashSet<i64> = face_ids
+        let file_ids: Vec<i64> = face_ids
             .iter()
+            .filter(|face_id| !assigned_faces.contains(face_id.as_str()))
             .filter_map(|face_id| try_file_id_from_face_id(face_id))
+            .filter(|file_id| files.is_none_or(|files| files.contains(file_id)))
             .collect();
-        let Some(newest_file_id) = files.iter().copied().max() else {
+        let face_count = file_ids.len();
+        let Some(newest_file_id) = file_ids.iter().copied().max() else {
             continue;
         };
+        if face_count < min_faces {
+            continue;
+        }
         listed.push(UnnamedCluster {
             cluster_id,
-            face_count: face_ids.len(),
-            file_count: files.len(),
+            face_count,
+            file_count: file_ids.iter().collect::<HashSet<_>>().len(),
             newest_file_id,
         });
     }
@@ -869,7 +889,13 @@ mod tests {
         );
 
         assert!(has_any_clusters(&store).unwrap());
-        let listed = unnamed_clusters(&store, &[remote_person], MIN_UNNAMED_CLUSTER_FACES).unwrap();
+        let listed = unnamed_clusters(
+            &store,
+            std::slice::from_ref(&remote_person),
+            MIN_UNNAMED_CLUSTER_FACES,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             listed,
             vec![
@@ -892,6 +918,59 @@ mod tests {
                     newest_file_id: 40,
                 },
             ]
+        );
+
+        // Faces another app named under its own cluster ID are not unnamed.
+        let renamed = synced_person(
+            "p_other",
+            11,
+            json!({
+                "name": "Other",
+                "assigned": [{"id": "c_remote_other", "faces": ["50_0", "60_0"]}],
+            }),
+        );
+        let listed = unnamed_clusters(
+            &store,
+            &[remote_person.clone(), renamed],
+            MIN_UNNAMED_CLUSTER_FACES,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                UnnamedCluster {
+                    cluster_id: "c_three".to_owned(),
+                    face_count: 2,
+                    file_count: 2,
+                    newest_file_id: 55,
+                },
+                UnnamedCluster {
+                    cluster_id: "c_two".to_owned(),
+                    face_count: 2,
+                    file_count: 1,
+                    newest_file_id: 40,
+                },
+            ]
+        );
+
+        // Only faces in the given files count, and the minimum applies to them.
+        let files = HashSet::from([50, 52, 60, 30]);
+        let listed = unnamed_clusters(
+            &store,
+            &[remote_person],
+            MIN_UNNAMED_CLUSTER_FACES,
+            Some(&files),
+        )
+        .unwrap();
+        assert_eq!(
+            listed,
+            vec![UnnamedCluster {
+                cluster_id: "c_three".to_owned(),
+                face_count: 2,
+                file_count: 2,
+                newest_file_id: 52,
+            }]
         );
     }
 

@@ -1,4 +1,11 @@
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap, HashSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use ente_core::Session;
@@ -6,16 +13,24 @@ use ente_photos::{
     people::{self, Person},
     similar_images::People,
 };
-use ente_photos_ml::cluster::SyncedPerson;
+use ente_photos_ml::{
+    cluster::{self, MIN_UNNAMED_CLUSTER_FACES, SyncedPerson, UnnamedCluster},
+    convert::JpegConverter,
+    crop,
+    select::IndexableFile,
+    source,
+};
 use serde_json::{Map, Value};
 
 use crate::{
-    args::{ListArgs, Options},
+    args::{ListArgs, Options, PeopleClustersArgs},
     core_db::{self, Db, OptionalExtension, SqliteResult, params},
-    output::{self, PersonView, escape_controls, select},
+    output::{self, ClusterView, PersonView, escape_controls, select},
 };
 
-use super::replica::Replica;
+use super::{ml, replica::Replica, upload::tools::InstalledTools};
+
+const NO_CLUSTERS: &str = "No unnamed clusters on this device; run ente photos ml cluster or ente photos ml index to group new faces.";
 
 pub const SCHEMA: &str = "
     CREATE TABLE photos_people_sync (id INTEGER PRIMARY KEY CHECK(id=1), cursor INTEGER NOT NULL);
@@ -110,6 +125,170 @@ pub fn list(
     output::people(people.into_iter(), args, as_json)?;
     ensure!(!incomplete, "people list is incomplete");
     Ok(())
+}
+
+/// Lists the unnamed clusters of two or more faces, writing a crop of each
+/// listed one with `--crop`.
+pub async fn clusters(
+    args: &PeopleClustersArgs,
+    album: Option<i64>,
+    mut incomplete: bool,
+    cache: &mut ml::Cache,
+    session: &Session,
+    replica: &Replica<'_>,
+    options: &Options,
+) -> Result<()> {
+    let scope = replica.file_ids(album)?;
+    cache.download(replica, &scope, session, options).await?;
+    let missing = cache.pending()?.intersection(&scope).count();
+    incomplete |= ml::report_missing(missing, options);
+    let people = synced(replica.db, &mut incomplete)?;
+    let listed = cluster::unnamed_clusters(
+        cache.store(),
+        &people,
+        MIN_UNNAMED_CLUSTER_FACES,
+        Some(&scope),
+    )
+    .context("cannot list the unnamed clusters")?;
+    let crops = match &args.crop {
+        Some(directory) => {
+            // Only the listed clusters are cropped.
+            let shown = args.list.limit().map_or(listed.len(), |n| n as usize);
+            let shown = &listed[..listed.len().min(shown)];
+            let crops =
+                write_crops(directory, shown, &people, cache, session, replica, &scope).await?;
+            incomplete |= crops.iter().any(Option::is_none);
+            Some(crops)
+        }
+        None => None,
+    };
+    let written = crops.iter().flatten().flatten().count();
+    let mut crops = crops.map(Vec::into_iter);
+    let views = listed.into_iter().map(|cluster| ClusterView {
+        id: cluster.cluster_id,
+        face_count: cluster.face_count,
+        file_count: cluster.file_count,
+        newest_file_id: cluster.newest_file_id.to_string(),
+        crop: crops.as_mut().map(|crops| {
+            crops
+                .next()
+                .flatten()
+                .map(|path| path.to_string_lossy().into_owned())
+        }),
+    });
+    output::clusters(views, &args.list, options.json, NO_CLUSTERS)?;
+    if let Some(directory) = &args.crop {
+        eprintln!(
+            "Wrote {} to {}.",
+            output::count(written, "face crop", "face crops"),
+            directory.display()
+        );
+    }
+    ensure!(!incomplete, "people clusters is incomplete");
+    Ok(())
+}
+
+/// Writes the best face of each cluster to `directory`, returning where each
+/// one went, or `None` when it could not be cropped.
+async fn write_crops(
+    directory: &Path,
+    clusters: &[UnnamedCluster],
+    people: &[SyncedPerson],
+    cache: &ml::Cache,
+    session: &Session,
+    replica: &Replica<'_>,
+    scope: &HashSet<i64>,
+) -> Result<Vec<Option<PathBuf>>> {
+    fs::create_dir_all(directory)
+        .with_context(|| format!("cannot create {}", directory.display()))?;
+    let assigned = cluster::assigned_face_ids(people);
+    let mut faces = Vec::with_capacity(clusters.len());
+    for cluster in clusters {
+        let id = &cluster.cluster_id;
+        let face = if !is_file_name(id) {
+            eprintln!(
+                "cluster {}: its ID can't be used as a file name",
+                escape_controls(id)
+            );
+            None
+        } else {
+            let unnamed =
+                |face_id: &str, file_id| scope.contains(&file_id) && !assigned.contains(face_id);
+            match crop::best_face_for_cluster_where(cache.store(), id, unnamed) {
+                Ok(face) => Some(face),
+                Err(error) => {
+                    eprintln!("cluster {}: {error}", escape_controls(id));
+                    None
+                }
+            }
+        };
+        faces.push(face);
+    }
+    let ids: HashSet<i64> = faces.iter().flatten().map(|face| face.file_id).collect();
+    let files: HashMap<i64, IndexableFile> = replica.files_with_ids(None, &ids, |rows| {
+        let mut files = HashMap::new();
+        for row in rows {
+            let entry = row?;
+            match entry.file {
+                Ok(file) => {
+                    files.insert(entry.id, IndexableFile::from(file));
+                }
+                Err(error) => eprintln!("file {}: {error:#}", entry.id),
+            }
+        }
+        Ok(files)
+    })?;
+    let http = source::download_http()?;
+    let converter: Arc<dyn JpegConverter> = Arc::new(InstalledTools::default());
+    let mut written = Vec::with_capacity(clusters.len());
+    for (cluster, face) in clusters.iter().zip(faces) {
+        let id = escape_controls(&cluster.cluster_id);
+        let Some(face) = face else {
+            written.push(None);
+            continue;
+        };
+        let Some(file) = files.get(&face.file_id) else {
+            eprintln!("cluster {id}: file {} can't be read", face.file_id);
+            written.push(None);
+            continue;
+        };
+        match crop::crop_face(session, &http, file, &face, Some(converter.clone())).await {
+            Ok(jpeg) => {
+                let path = directory.join(format!("{}.jpg", cluster.cluster_id));
+                replace(&path, &jpeg)?;
+                written.push(Some(path));
+            }
+            Err(error) => {
+                eprintln!(
+                    "cluster {id}: cannot crop a face from file {}: {error}",
+                    file.id
+                );
+                written.push(None);
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// Writes `bytes` to `path` through a new file in the same directory, so
+/// that an existing file or link there is replaced, never written through.
+fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    let cannot = || format!("cannot write {}", path.display());
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(directory).with_context(cannot)?;
+    file.write_all(bytes).with_context(cannot)?;
+    file.persist(path)
+        .map_err(|error| error.error)
+        .with_context(cannot)?;
+    Ok(())
+}
+
+/// Whether `id` is safe as a file name on every platform.
+fn is_file_name(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 pub fn file_ids(db: &Db, selector: &str) -> Result<BTreeSet<i64>> {

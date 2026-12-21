@@ -5,7 +5,7 @@ use super::{
     rewind::{face_id, save_ml},
     *,
 };
-use crate::discover::ml_directory;
+use crate::discover::{encrypted_ml_data, ml_directory};
 
 async fn ml_enabled(origin: &str, owner: &AuthenticatedAccount) -> bool {
     let flags: Value = api(Method::GET, origin, owner, "/remote-store/feature-flags")
@@ -227,6 +227,211 @@ fn ml_index_skips_indexed_files_without_models_and_updates_people() -> TestResul
         );
         let text = String::from_utf8(success(home.run(&["photos", "ml", "index"])).stdout).unwrap();
         assert_eq!(text, "Already indexed: 2 files.\n");
+        Ok(())
+    })
+}
+
+/// A face embedding along `axis`, nudged by `noise`.
+fn face_embedding(axis: usize, noise: f32) -> Vec<f32> {
+    let mut embedding = vec![0.0f32; 192];
+    embedding[axis] = 1.0;
+    embedding[100] = noise;
+    embedding
+}
+
+/// Saves `mldata` for `file_id` with one face, in the middle of the photo.
+async fn save_face(
+    origin: &str,
+    owner: &AuthenticatedAccount,
+    file_id: i64,
+    key: &Key,
+    embedding: Vec<f32>,
+) {
+    let data = json!({
+        "face": {"version": 1, "client": "ente-cli-cluster-test", "width": 400, "height": 300, "faces": [{
+            "faceID": face_id(file_id, 1),
+            "embedding": embedding,
+            "score": 0.9,
+            "blur": 120.0,
+            "detection": {
+                "box": {"x": 0.3, "y": 0.2, "width": 0.4, "height": 0.5},
+                "landmarks": [
+                    {"x": 0.4, "y": 0.35},
+                    {"x": 0.6, "y": 0.35},
+                    {"x": 0.5, "y": 0.45},
+                    {"x": 0.42, "y": 0.58},
+                    {"x": 0.58, "y": 0.58},
+                ],
+            },
+        }]},
+        "clip": {"version": 1, "client": "ente-cli-cluster-test", "embedding": vec![0.0f32; 512]},
+    });
+    let mut body = encrypted_ml_data(key, &data);
+    body["fileID"] = json!(file_id);
+    body["type"] = json!("mldata");
+    api(Method::PUT, origin, owner, "/files/data")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+#[test]
+fn ml_index_cluster_updates_named_people_and_lists_unnamed_clusters() -> TestResult {
+    Museum::run_async(|origin| async move {
+        let email = format!("ml-cluster-{}@example.org", Uuid::new_v4());
+        let owner = create_account(&origin, &email).await;
+        let home = TestHome::new();
+        login(&home, "photos", &email, &["--host", &origin]);
+        success(home.run(&["photos", "ml", "enable"]));
+
+        let mut photo = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(400, 300, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        }))
+        .write_to(&mut photo, image::ImageFormat::Png)
+        .unwrap();
+        let (trips, trips_key) = create_album(&origin, &owner, "Trips", "album").await;
+        let (phone, phone_key) = create_album(&origin, &owner, "Phone", "album").await;
+        let mut files = Vec::new();
+        // Ada three times, someone else twice and a stranger once.
+        for (index, (album, album_key, axis)) in [
+            (trips, &trips_key, 0),
+            (trips, &trips_key, 0),
+            (trips, &trips_key, 0),
+            (trips, &trips_key, 1),
+            (phone, &phone_key, 1),
+            (trips, &trips_key, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let metadata = json!({"title": format!("{index}.png"), "fileType": 0, "creationTime": 1_700_000_000_000_000i64 + index as i64});
+            let (file, key) =
+                upload_fixture(&origin, &owner, album, album_key, photo.get_ref(), metadata).await;
+            let noise = 0.01 * index as f32;
+            save_face(&origin, &owner, file, &key, face_embedding(axis, noise)).await;
+            files.push(file);
+        }
+        let people_key = create_people_key(&origin, &owner).await;
+        save_person(
+            &origin,
+            &owner,
+            &people_key,
+            None,
+            &json!({"name": "Ada", "assigned": [{"id": "cluster_ada", "faces": [face_id(files[0], 1)]}], "futureKey": 1}),
+        )
+        .await;
+
+        let output = success(home.run(&["photos", "people", "clusters"]));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "No unnamed clusters on this device; run ente photos ml cluster or ente photos ml index to group new faces.\n"
+        );
+
+        let summary = home.json(&["photos", "ml", "cluster"]);
+        assert_eq!(summary["complete"], true, "{summary}");
+        assert_eq!(summary["faces"], 6, "{summary}");
+        assert_eq!(summary["peopleUpdated"], 1, "{summary}");
+        assert_eq!(summary["peopleConflicts"], 0, "{summary}");
+        assert_eq!(summary["unnamedClusters"], 1, "{summary}");
+        assert!(
+            summary["clusteredFaces"].as_u64().unwrap() >= 4,
+            "{summary}"
+        );
+        let people = home.json(&["photos", "people", "list"]);
+        assert_eq!(people[0]["name"], "Ada", "{people}");
+        assert_eq!(
+            people[0]["fileCount"], 3,
+            "Ada now has the new faces on the server: {people}"
+        );
+
+        let summary = home.json(&["photos", "ml", "cluster"]);
+        assert_eq!(
+            (
+                summary["peopleUpdated"].clone(),
+                summary["clusteredFaces"].clone()
+            ),
+            (json!(0), json!(0)),
+            "a second run changes nothing: {summary}"
+        );
+        let text =
+            String::from_utf8(success(home.run(&["photos", "ml", "cluster"])).stdout).unwrap();
+        assert_eq!(
+            text,
+            "No new faces to cluster.
+1 cluster without a name; see ente photos people clusters.
+"
+        );
+
+        let clusters = home.json(&["photos", "people", "clusters"]);
+        let listed = clusters.as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{clusters}");
+        let cluster = &listed[0];
+        let id = cluster["id"].as_str().unwrap().to_owned();
+        assert_ne!(id, "cluster_ada");
+        assert_eq!(cluster["faceCount"], 2, "{clusters}");
+        assert_eq!(cluster["fileCount"], 2, "{clusters}");
+        assert_eq!(cluster["newestFileId"], files[3].max(files[4]).to_string());
+        assert!(cluster.get("crop").is_none(), "{clusters}");
+        assert_eq!(
+            home.json(&["--offline", "photos", "people", "clusters"]),
+            clusters
+        );
+        // One of the two faces is in Phone.
+        assert_eq!(
+            home.json(&["photos", "people", "clusters", "--album", "Phone"]),
+            json!([])
+        );
+        let table =
+            String::from_utf8(success(home.run(&["photos", "people", "clusters"])).stdout).unwrap();
+        assert!(table.starts_with("CLUSTER"), "{table}");
+        assert!(table.contains(&id), "{table}");
+
+        let faces = home.dir.path().join("faces");
+        let path = faces.join(format!("{id}.jpg"));
+        // A link where the crop goes is replaced, not written through.
+        let elsewhere = home.dir.path().join("elsewhere.txt");
+        fs::write(&elsewhere, "keep").unwrap();
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(&faces).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        }
+        let output = success(home.run(&[
+            "photos",
+            "people",
+            "clusters",
+            "--json",
+            "--crop",
+            faces.to_str().unwrap(),
+        ]));
+        let cropped: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(cropped[0]["crop"], path.to_str().unwrap(), "{cropped}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Wrote 1 face crop to"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let jpeg = fs::read(&path).unwrap();
+        assert_eq!(&jpeg[..3], b"\xff\xd8\xff");
+        let crop = image::load_from_memory(&jpeg).unwrap();
+        assert!(crop.width() > 0 && crop.height() > 0);
+        assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "keep");
+
+        // Named in another app under its own cluster ID, without clustering again.
+        save_person(
+            &origin,
+            &owner,
+            &people_key,
+            None,
+            &json!({"name": "Grace", "assigned": [{"id": "cluster_grace", "faces": [face_id(files[3], 1), face_id(files[4], 1)]}]}),
+        )
+        .await;
+        assert_eq!(home.json(&["photos", "people", "clusters"]), json!([]));
         Ok(())
     })
 }

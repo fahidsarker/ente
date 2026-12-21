@@ -337,6 +337,32 @@ impl MlIndexView {
     }
 }
 
+/// What `ml cluster` did.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MlClusterView {
+    pub complete: bool,
+    /// Faces that can be clustered.
+    pub faces: usize,
+    pub clustered_faces: usize,
+    pub people_updated: usize,
+    pub people_conflicts: usize,
+    pub unnamed_clusters: usize,
+}
+
+/// An unnamed cluster in `people clusters`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterView {
+    pub id: String,
+    pub face_count: usize,
+    pub file_count: usize,
+    pub newest_file_id: String,
+    /// With `--crop`, where the crop was written, if it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Option<String>>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingView {
@@ -1106,6 +1132,45 @@ pub fn ml_index_summary(out: &mut impl Write, view: &MlIndexView) -> Result<()> 
     Ok(())
 }
 
+pub fn ml_cluster(view: &MlClusterView, as_json: bool) -> Result<()> {
+    if as_json {
+        return json(view);
+    }
+    let mut stdout = std::io::stdout().lock();
+    if view.clustered_faces > 0 {
+        writeln!(
+            stdout,
+            "Clustered {}.",
+            count(view.clustered_faces, "new face", "new faces")
+        )?;
+    } else {
+        writeln!(stdout, "No new faces to cluster.")?;
+    }
+    if view.people_updated > 0 {
+        writeln!(
+            stdout,
+            "Added new faces to {}.",
+            count(view.people_updated, "named person", "named people")
+        )?;
+    }
+    if view.people_conflicts > 0 {
+        writeln!(
+            stdout,
+            "{} changed elsewhere meanwhile; run again to update them.",
+            count(view.people_conflicts, "named person", "named people")
+        )?;
+    }
+    if view.unnamed_clusters > 0 {
+        writeln!(
+            stdout,
+            "{} without a name; see ente photos people clusters.",
+            count(view.unnamed_clusters, "cluster", "clusters")
+        )?;
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
 pub fn similar(groups: &[SimilarGroupView], args: &ListArgs, as_json: bool) -> Result<()> {
     let limit = args.limit().map_or(usize::MAX, |n| n as usize);
     let shown = &groups[..groups.len().min(limit)];
@@ -1217,6 +1282,29 @@ pub fn people(
                 escape_controls(&person.name),
                 person.file_count.to_string(),
                 if person.hidden { "yes" } else { "no" }.to_owned(),
+            ]
+        },
+    )
+}
+
+pub fn clusters(
+    clusters: impl Iterator<Item = ClusterView>,
+    args: &ListArgs,
+    as_json: bool,
+    empty: &str,
+) -> Result<()> {
+    list(
+        clusters.map(Ok),
+        args,
+        as_json,
+        ["CLUSTER", "FACES", "FILES", "NEWEST FILE"],
+        empty,
+        |cluster| {
+            [
+                escape_controls(&cluster.id),
+                cluster.face_count.to_string(),
+                cluster.file_count.to_string(),
+                cluster.newest_file_id,
             ]
         },
     )

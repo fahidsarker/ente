@@ -1113,11 +1113,42 @@ Examples:
   ente photos people list
   ente photos file list --person \"Ada Lovelace\"";
 
+const PEOPLE_CLUSTERS_HELP: &str = "Refreshes Photos data first; --offline reads previously synced data.
+Lists the groups of similar faces on this device that are not a named person yet, with the most faces first.
+Groups with a single face are left out. Name or merge them in the Ente Photos app.
+The groups come from `ente photos ml cluster` or `ente photos ml index` on this device; until one of them ran, the list is empty.
+`ente photos memories` and `ente photos rewind` set this device's groups back to the named people; run `ml cluster` again afterwards.
+Requires machine learning to be on for your account.
+--album counts only the faces in that album's files, and leaves out groups with fewer than two of them.
+--crop DIR also writes the best face of each listed group to DIR/<cluster ID>.jpg, to tell them apart.
+It downloads one file per group, so it requires network access. Existing crops are replaced.
+With --json, returns an array. Fields: id (string); faceCount, fileCount (integers); newestFileId (string);
+with --crop, crop (string, null when the face could not be cropped).
+
+Examples:
+  ente photos people clusters
+  ente photos people clusters --limit 10 --crop faces";
+
 #[derive(Subcommand)]
 pub enum PeopleCommand {
     #[command(about = "List people and how many files each one is in")]
     #[command(after_long_help = PERSON_HELP)]
     List(ListArgs),
+    #[command(about = "List groups of similar faces that have no name yet")]
+    #[command(after_long_help = PEOPLE_CLUSTERS_HELP)]
+    Clusters(PeopleClustersArgs),
+}
+
+#[derive(Args)]
+pub struct PeopleClustersArgs {
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Write the best face of each listed group to DIR/<cluster ID>.jpg"
+    )]
+    pub crop: Option<PathBuf>,
+    #[command(flatten)]
+    pub list: ListArgs,
 }
 
 const DISCOVER_HELP: &str = "Refreshes Photos data first; --offline reads previously synced data.
@@ -1318,6 +1349,19 @@ Examples:
   ente photos ml status
   ente photos ml status --album Holidays --json";
 
+const ML_CLUSTER_HELP: &str = "Requires network access.
+Groups similar faces in your photos and adds the new faces to the people you named in the Ente apps, as ml index does after indexing.
+Uses the face results already saved to your account; it indexes nothing (see `ente photos ml index`).
+Named people are updated on your account; groups without a name stay on this device (see `ente photos people clusters`).
+Covers every file, so --album does not apply.
+Requires machine learning to be on for your account.
+Progress goes to stderr. With --json, returns a summary object: complete (boolean);
+faces, clusteredFaces, peopleUpdated, peopleConflicts, unnamedClusters (integers).
+Exits 1 when a named person could not be updated, or when some face results or people could not be read.
+
+Example:
+  ente photos ml cluster";
+
 const ML_ENABLE_HELP: &str = "Requires network access.
 Turns on machine learning for your account, the same setting as Settings > Machine learning in the Ente Photos app.
 The Ente apps then index your photos on your devices and share the results through your account, end-to-end encrypted.
@@ -1346,6 +1390,9 @@ pub enum MlCommand {
     #[command(about = "Count indexed, waiting and failed files, faces and people")]
     #[command(after_long_help = ML_STATUS_HELP)]
     Status,
+    #[command(about = "Group similar faces and update named people, without indexing")]
+    #[command(after_long_help = ML_CLUSTER_HELP)]
+    Cluster,
     #[command(about = "Turn on machine learning for this account")]
     #[command(after_long_help = ML_ENABLE_HELP)]
     Enable,

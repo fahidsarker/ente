@@ -52,7 +52,7 @@ pub enum CropError {
 /// Picks the highest-scoring face in `cluster_id` with a valid positive-sized
 /// bounding box.
 pub fn best_face_for_cluster(store: &MlStore, cluster_id: &str) -> Result<BestFace, CropError> {
-    best_face_for_cluster_filtered(store, cluster_id, None)
+    best_face_for_cluster_where(store, cluster_id, |_, _| true)
 }
 
 /// Picks the highest-scoring usable face in `cluster_id` whose file ID is in
@@ -62,13 +62,17 @@ pub fn best_face_for_cluster_in_files(
     cluster_id: &str,
     available_file_ids: &HashSet<i64>,
 ) -> Result<BestFace, CropError> {
-    best_face_for_cluster_filtered(store, cluster_id, Some(available_file_ids))
+    best_face_for_cluster_where(store, cluster_id, |_, file_id| {
+        available_file_ids.contains(&file_id)
+    })
 }
 
-fn best_face_for_cluster_filtered(
+/// Picks the highest-scoring usable face in `cluster_id` for which `keep`
+/// (given the face ID and its file ID) returns true.
+pub fn best_face_for_cluster_where(
     store: &MlStore,
     cluster_id: &str,
-    available_file_ids: Option<&HashSet<i64>>,
+    keep: impl Fn(&str, i64) -> bool,
 ) -> Result<BestFace, CropError> {
     let face_ids = store
         .db()
@@ -77,7 +81,7 @@ fn best_face_for_cluster_filtered(
         let Some(file_id) = try_file_id_from_face_id(&face_id) else {
             continue;
         };
-        if available_file_ids.is_some_and(|allowed| !allowed.contains(&file_id)) {
+        if !keep(&face_id, file_id) {
             continue;
         }
         let faces = store.db().get_faces_for_given_file_id(file_id)?;
@@ -291,6 +295,9 @@ mod tests {
         let filtered = best_face_for_cluster_in_files(&store, "c1", &allowed).unwrap();
         assert_eq!(filtered.face_id, "3_0");
         assert_eq!(filtered.file_id, 3);
+        let filtered =
+            best_face_for_cluster_where(&store, "c1", |face_id, _| face_id != "2_0").unwrap();
+        assert_eq!(filtered.face_id, "3_0");
 
         assert!(matches!(
             best_face_for_cluster(&store, "missing"),
