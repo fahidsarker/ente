@@ -3032,16 +3032,22 @@ name = "ente-photos-ml"
 version = "0.0.0"
 dependencies = [
  "ente-assets",
+ "ente-core",
+ "ente-live-photo",
  "ente-ml",
+ "ente-photos",
  "flate2",
  "image",
  "log",
+ "mockito",
  "ort",
+ "serde_json",
  "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "zip",
 ]
 
 [[package]]
