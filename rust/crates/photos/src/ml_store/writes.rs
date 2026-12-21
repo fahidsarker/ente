@@ -7,8 +7,8 @@ use super::index::FACE_INDEX_MINIMUM_SCORE;
 use super::{Error, FillState, Index, IndexResult, MlStore, Result, state};
 use crate::ml_data::MlData;
 use crate::ml_db::{
-    self, ClipEmbedding, ClusterSummary, ClusteringWrite, FaceRow, FdStatus,
-    try_file_id_from_face_id,
+    self, ClipEmbedding, ClusterSummary, ClusteringWrite, FaceRow, FdStatus, PetBodyRow,
+    PetFaceRow, try_file_id_from_face_id,
 };
 use crate::people::PersonLinks;
 
@@ -61,6 +61,27 @@ impl MlStore {
             result?;
         }
         self.write_clip(&clips)
+    }
+
+    /// Stores local pet scan results for `file_id` in SQLite only (no VecDb
+    /// indexes). Passing empty `faces` records a `score = 0.0` sentinel row so
+    /// body-only and zero-detection scans count as pet-indexed.
+    pub fn put_pets(
+        &self,
+        file_id: i64,
+        faces: &[PetFaceRow],
+        bodies: &[PetBodyRow],
+    ) -> Result<()> {
+        if faces.iter().any(|face| face.file_id != file_id)
+            || bodies.iter().any(|body| body.file_id != file_id)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "pet ML data for file {file_id} holds rows of another file"
+            )));
+        }
+        let _mutations = self.lock_mutations();
+        self.db.replace_pets_for_file(file_id, faces, bodies)?;
+        Ok(())
     }
 
     fn replace_faces(&self, file_ids: &[i64], faces: &[FaceRow]) -> Result<()> {
@@ -1807,5 +1828,89 @@ mod tests {
             .get_cluster_to_cluster_summary(&["manual".to_owned()])
             .unwrap();
         assert_eq!(manual_summary["manual"].count, 1);
+    }
+
+    #[test]
+    fn put_pets_stores_and_replaces_rows_and_rejects_foreign_rows() {
+        use crate::ml_db::{PET_ML_VERSION, PetBodyRow, PetFaceRow};
+
+        let (directory, store) = open();
+        let face = PetFaceRow {
+            file_id: 7,
+            pet_face_id: "7_pet_a".to_owned(),
+            detection_json: r#"{"box":{"x":0.1,"y":0.2,"width":0.3,"height":0.4}}"#.to_owned(),
+            species: 0,
+            score: 0.9,
+            image_height: 1000,
+            image_width: 1200,
+            ml_version: PET_ML_VERSION,
+        };
+        let body = PetBodyRow {
+            file_id: 7,
+            pet_body_id: "7_body_a".to_owned(),
+            detection_json: r#"{"box":{"x":0.1,"y":0.2,"width":0.5,"height":0.6}}"#.to_owned(),
+            species: 16,
+            score: 0.85,
+            image_height: 1000,
+            image_width: 1200,
+            ml_version: PET_ML_VERSION,
+        };
+
+        store
+            .put_pets(7, std::slice::from_ref(&face), std::slice::from_ref(&body))
+            .unwrap();
+        assert_eq!(
+            store
+                .db()
+                .get_pet_faces_for_file_ids(&[7], PET_ML_VERSION)
+                .unwrap(),
+            vec![face.clone()]
+        );
+        assert_eq!(
+            store
+                .db()
+                .get_pet_bodies_for_file_ids(&[7], PET_ML_VERSION)
+                .unwrap(),
+            vec![body]
+        );
+        assert_eq!(
+            store.db().count_pet_indexed_files(PET_ML_VERSION).unwrap(),
+            1
+        );
+
+        let foreign = PetFaceRow { file_id: 8, ..face };
+        assert!(matches!(
+            store.put_pets(7, &[foreign], &[]),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        store.put_pets(7, &[], &[]).unwrap();
+        assert_eq!(
+            store.db().count_pet_indexed_files(PET_ML_VERSION).unwrap(),
+            1
+        );
+        assert_eq!(
+            store.db().pet_indexed_file_ids(PET_ML_VERSION).unwrap(),
+            HashMap::from([(7, PET_ML_VERSION)])
+        );
+        let sentinel_faces = store
+            .db()
+            .get_pet_faces_for_file_ids(&[7], PET_ML_VERSION)
+            .unwrap();
+        assert_eq!(sentinel_faces.len(), 1);
+        assert!(!sentinel_faces[0].is_detected());
+        assert!(
+            store
+                .db()
+                .get_pet_bodies_for_file_ids(&[7], PET_ML_VERSION)
+                .unwrap()
+                .is_empty()
+        );
+        let vecdb_files: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "vecdb"))
+            .collect();
+        assert!(vecdb_files.is_empty());
     }
 }

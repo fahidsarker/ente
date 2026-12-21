@@ -12,6 +12,7 @@ sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+zip.workspace = true
 
 [lints]
 workspace = true

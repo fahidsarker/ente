@@ -19,6 +19,22 @@ pub struct ClipSimilarity {
 }
 
 impl MlStore {
+    pub fn search_clip(
+        &self,
+        embedding: &[f32],
+        minimum_similarity: f64,
+    ) -> Result<Vec<ClipSimilarity>> {
+        let query = ClipQuery {
+            embedding: embedding.to_vec(),
+            minimum_similarity,
+        };
+        Ok(self
+            .scan_clip_similarities(&[query])?
+            .into_iter()
+            .next()
+            .unwrap_or_default())
+    }
+
     pub fn scan_clip_similarities(
         &self,
         queries: &[ClipQuery],
@@ -199,5 +215,30 @@ mod tests {
                 .unwrap(),
             [vec![], vec![]]
         );
+    }
+
+    #[test]
+    fn search_clip_matches_a_single_embedding_above_the_threshold_best_first() {
+        let (_directory, store) = open();
+        store
+            .db()
+            .insert_clip_rows(&[
+                scoring(1, 0.125),
+                scoring(2, 0.875),
+                scoring(3, 0.5),
+                scoring(4, 0.25),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            store
+                .search_clip(&one_hot(CLIP_EMBEDDING_DIMENSIONS, 0), 0.25)
+                .unwrap(),
+            [scored(2, 0.875), scored(3, 0.5), scored(4, 0.25)]
+        );
+        assert!(matches!(
+            store.search_clip(&[1.0; 3], 0.25),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

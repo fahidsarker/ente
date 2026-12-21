@@ -11,6 +11,7 @@ use crate::download::{self, CancellationToken, DownloadTarget, Downloader, Error
 
 const STAGING_DIR: &str = ".staging";
 const ARCHIVE_FILE: &str = ".archive.tar.gz";
+const ZIP_ARCHIVE_FILE: &str = ".archive.zip";
 const EXTRACTION_DIR: &str = ".extracted";
 const ASSET_CONCURRENCY: usize = 2;
 
@@ -20,10 +21,26 @@ pub struct Asset {
     kind: AssetKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveFormat {
+    TarGz,
+    Zip,
+}
+
+impl ArchiveFormat {
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::TarGz => ARCHIVE_FILE,
+            Self::Zip => ZIP_ARCHIVE_FILE,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AssetKind {
     Files(Vec<AssetFile>),
-    TarGz {
+    Archive {
+        format: ArchiveFormat,
         url: String,
         size: u64,
         sha256: String,
@@ -89,11 +106,35 @@ impl Asset {
         size: u64,
         sha256: String,
     ) -> Result<Self, Error> {
+        Self::archive(ArchiveFormat::TarGz, components, url, size, sha256)
+    }
+
+    pub fn zip(
+        components: Vec<String>,
+        url: String,
+        size: u64,
+        sha256: String,
+    ) -> Result<Self, Error> {
+        Self::archive(ArchiveFormat::Zip, components, url, size, sha256)
+    }
+
+    fn archive(
+        format: ArchiveFormat,
+        components: Vec<String>,
+        url: String,
+        size: u64,
+        sha256: String,
+    ) -> Result<Self, Error> {
         validate_components(&components)?;
         download::validate_sha256(&sha256)?;
         Ok(Self {
             components,
-            kind: AssetKind::TarGz { url, size, sha256 },
+            kind: AssetKind::Archive {
+                format,
+                url,
+                size,
+                sha256,
+            },
         })
     }
 }
@@ -163,7 +204,7 @@ impl AssetStore {
             AssetKind::Files(files) => files
                 .iter()
                 .all(|file| is_regular_file(&directory.join(&file.name))),
-            AssetKind::TarGz { .. } => is_directory(&directory),
+            AssetKind::Archive { .. } => is_directory(&directory),
         }
     }
 
@@ -330,7 +371,9 @@ impl AssetStore {
             .await?;
         match &asset.kind {
             AssetKind::Files(files) => self.publish_files(asset, files)?,
-            AssetKind::TarGz { .. } => self.publish_archive(asset, cancellation).await?,
+            AssetKind::Archive { format, .. } => {
+                self.publish_archive(asset, *format, cancellation).await?
+            }
         }
         Ok(())
     }
@@ -398,12 +441,17 @@ impl AssetStore {
                     destination: staging.join(&file.name),
                 })
                 .collect(),
-            AssetKind::TarGz { url, size, sha256 } => vec![DownloadTarget {
+            AssetKind::Archive {
+                format,
+                url,
+                size,
+                sha256,
+            } => vec![DownloadTarget {
                 label: asset.components.last().cloned().unwrap_or_default(),
                 url: url.clone(),
                 expected_size: *size,
                 sha256: sha256.clone(),
-                destination: staging.join(ARCHIVE_FILE),
+                destination: staging.join(format.file_name()),
             }],
         }
     }
@@ -442,19 +490,27 @@ impl AssetStore {
     async fn publish_archive(
         &self,
         asset: &Asset,
+        format: ArchiveFormat,
         cancellation: CancellationToken,
     ) -> Result<(), Error> {
         let staging = self.staging_dir(asset);
-        let archive_path = staging.join(ARCHIVE_FILE);
+        let archive_path = staging.join(format.file_name());
         let extraction_dir = staging.join(EXTRACTION_DIR);
         let extraction_for_task = extraction_dir.clone();
         let extraction_cancellation = cancellation.clone();
         let source = tokio::task::spawn_blocking(move || {
-            let result = archive::extract_tar_gz(
-                &archive_path,
-                &extraction_for_task,
-                &extraction_cancellation,
-            );
+            let result = match format {
+                ArchiveFormat::TarGz => archive::extract_tar_gz(
+                    &archive_path,
+                    &extraction_for_task,
+                    &extraction_cancellation,
+                ),
+                ArchiveFormat::Zip => archive::extract_zip(
+                    &archive_path,
+                    &extraction_for_task,
+                    &extraction_cancellation,
+                ),
+            };
             if result.is_err() {
                 let _ = fs::remove_dir_all(&extraction_for_task);
             }
@@ -1205,6 +1261,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extracts_and_publishes_zip() {
+        for (name, entries, expected) in [
+            (
+                "zip-archive",
+                vec![
+                    ("ort/lib/onnxruntime.dll", b"dll-bytes".as_slice()),
+                    ("ort/README.txt", b"readme"),
+                ],
+                vec![
+                    ("lib/onnxruntime.dll", b"dll-bytes".as_slice()),
+                    ("README.txt", b"readme"),
+                ],
+            ),
+            (
+                "zip-flat",
+                vec![("a.dll", b"a".as_slice()), ("b.dll", b"b")],
+                vec![("a.dll", b"a".as_slice()), ("b.dll", b"b")],
+            ),
+        ] {
+            let root = scratch_dir(name);
+            let store = AssetStore::new(&root);
+            let asset = stage_zip(&store, name, zip_archive(&entries));
+            store
+                .download(
+                    std::slice::from_ref(&asset),
+                    |_| {},
+                    CancellationToken::default(),
+                )
+                .await
+                .unwrap();
+
+            let directory = store.asset_dir(&asset);
+            assert!(store.is_downloaded(&asset));
+            for (path, bytes) in expected {
+                assert_eq!(fs::read(directory.join(path)).unwrap(), bytes);
+            }
+            assert!(!store.staging_dir(&asset).exists());
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unsafe_empty_or_cancelled_zip_without_publishing() {
+        for (name, archive) in [
+            ("symlink", zip_with_symlink()),
+            ("parent-dir", zip_archive(&[("../outside.txt", b"bad")])),
+            (
+                "backslash-parent",
+                zip_archive(&[("..\\outside.txt", b"bad")]),
+            ),
+            ("absolute", zip_archive(&[("/etc/passwd", b"bad")])),
+            ("drive-prefix", zip_archive(&[("C:/evil.dll", b"bad")])),
+            ("empty", zip_archive(&[])),
+        ] {
+            let root = scratch_dir(&format!("zip-bad-{name}"));
+            let store = AssetStore::new(&root);
+            let asset = stage_zip(&store, name, archive);
+            let error = store
+                .download(
+                    std::slice::from_ref(&asset),
+                    |_| {},
+                    CancellationToken::default(),
+                )
+                .await
+                .expect_err(&format!("{name} should be rejected"));
+            assert!(matches!(error, Error::Validation(_)), "{name}: {error:?}");
+            assert!(!store.asset_dir(&asset).exists());
+            assert!(store.staging_dir(&asset).join(ZIP_ARCHIVE_FILE).is_file());
+            let _ = fs::remove_dir_all(root);
+        }
+
+        let root = scratch_dir("zip-cancel");
+        fs::create_dir_all(&root).unwrap();
+        let archive_path = root.join("archive.zip");
+        fs::write(&archive_path, zip_archive(&[("ort/a.dll", b"abc")])).unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            archive::extract_zip(&archive_path, &root.join("out"), &token),
+            Err(Error::Cancelled)
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn remove_keys_deletes_published_and_staged_data() {
         let root = scratch_dir("remove");
         let store = AssetStore::new(&root);
@@ -1297,6 +1438,50 @@ mod tests {
             archive.into_inner().unwrap().finish().unwrap();
         }
         bytes
+    }
+
+    fn stage_zip(store: &AssetStore, name: &str, archive: Vec<u8>) -> Asset {
+        let asset = Asset::zip(
+            key(&["ort", name]),
+            format!("https://example.invalid/{name}.zip"),
+            archive.len() as u64,
+            sha(&archive),
+        )
+        .unwrap();
+        let staging = store.staging_dir(&asset);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join(ZIP_ARCHIVE_FILE), archive).unwrap();
+        asset
+    }
+
+    fn zip_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, contents) in files {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(contents).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn zip_with_symlink() -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            writer
+                .add_symlink(
+                    "ort/link",
+                    "../outside",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
     }
 
     fn scratch_dir(name: &str) -> PathBuf {

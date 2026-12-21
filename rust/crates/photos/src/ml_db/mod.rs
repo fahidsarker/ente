@@ -18,7 +18,7 @@ pub use queries::faces::{
 };
 pub use queries::filedata::{FdStatus, PreviewInfo};
 pub use queries::persons::PersonToClusterIdToFaceIds;
-pub use queries::pets::PET_ML_VERSION;
+pub use queries::pets::{PET_ML_VERSION, PetBodyRow, PetFaceRow};
 pub(crate) use queries::vectors::VectorTable;
 pub use vector_encoding::VectorPrecision;
 
