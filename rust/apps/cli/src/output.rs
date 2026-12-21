@@ -139,6 +139,20 @@ pub struct DuplicateAlbumView {
     pub name: String,
 }
 
+/// A file `ml search` found.
+#[derive(Serialize)]
+pub struct SearchMatchView {
+    #[serde(flatten)]
+    file: FileView,
+    score: f64,
+}
+
+impl SearchMatchView {
+    pub fn new(file: FileView, score: f64) -> Self {
+        Self { file, score }
+    }
+}
+
 /// The plan and result of an upload. Files count Live Photos as one.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -741,6 +755,28 @@ pub fn files(
                     .map(|bytes| bytes.to_string())
                     .unwrap_or_default(),
                 file.album_ids.join(","),
+            ]
+        },
+    )
+}
+
+pub fn search_matches(
+    matches: impl Iterator<Item = Result<SearchMatchView>>,
+    args: &ListArgs,
+    as_json: bool,
+) -> Result<()> {
+    list(
+        matches,
+        args,
+        as_json,
+        ["ID", "NAME", "DATE", "SCORE"],
+        "No matching files.",
+        |found| {
+            [
+                found.file.id,
+                escape_controls(&found.file.name),
+                found.file.photo_time,
+                format!("{:.3}", found.score),
             ]
         },
     )

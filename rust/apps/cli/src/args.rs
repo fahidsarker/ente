@@ -521,7 +521,7 @@ Each member has id, email, status (admin, member or invited), admin, usedBytes a
         command: SimilarCommand,
     },
     #[command(
-        about = "Index your photos, turn machine learning on or off, and see or export its results"
+        about = "Index and search your photos, turn machine learning on or off, and see or export its results"
     )]
     Ml {
         #[arg(
@@ -1362,6 +1362,21 @@ Exits 1 when a named person could not be updated, or when some face results or p
 Example:
   ente photos ml cluster";
 
+const ML_SEARCH_HELP: &str = "Refreshes Photos data first; --offline reads previously synced data.
+Finds the photos, videos and Live Photos that show what TEXT describes, best match first, as search in Ente Desktop does.
+Compares TEXT with the search data saved for your files on this computer; TEXT is not sent anywhere.
+Files that are not indexed yet are not found; see `ente photos ml status` and `ente photos ml index`.
+Covers your own files, including hidden and archived ones; files others share with you are not included.
+To find files by words in their name or caption, use `ente photos file list --search`.
+Requires machine learning to be on for your account.
+The first search downloads the text model and runtime, shared by every account on this computer; --offline works after that.
+SCORE is the similarity of the file to TEXT; files below 0.175 are left out.
+With --json, returns an array of files with the fields of `file list`, and score (number).
+
+Examples:
+  ente photos ml search \"beach at sunset\"
+  ente photos ml search dog --album Holidays --limit 10";
+
 const ML_ENABLE_HELP: &str = "Requires network access.
 Turns on machine learning for your account, the same setting as Settings > Machine learning in the Ente Photos app.
 The Ente apps then index your photos on your devices and share the results through your account, end-to-end encrypted.
@@ -1393,6 +1408,9 @@ pub enum MlCommand {
     #[command(about = "Group similar faces and update named people, without indexing")]
     #[command(after_long_help = ML_CLUSTER_HELP)]
     Cluster,
+    #[command(about = "Find photos by describing what they show")]
+    #[command(after_long_help = ML_SEARCH_HELP)]
+    Search(MlSearchArgs),
     #[command(about = "Turn on machine learning for this account")]
     #[command(after_long_help = ML_ENABLE_HELP)]
     Enable,
@@ -1418,6 +1436,18 @@ pub struct MlIndexArgs {
         help = "Add what became of each file and the result to this file"
     )]
     pub log: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct MlSearchArgs {
+    #[arg(
+        value_name = "TEXT",
+        value_parser = nonempty_search,
+        help = "What to look for; quote text containing spaces"
+    )]
+    pub text: String,
+    #[command(flatten)]
+    pub list: ListArgs,
 }
 
 #[derive(Args)]

@@ -277,3 +277,44 @@ fn ml_index_cluster_and_people_clusters_need_machine_learning_on() {
         off.remove();
     }
 }
+
+#[test]
+fn ml_index_search_needs_text_and_offline_the_model() {
+    let server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    for text in ["", " \t "] {
+        let error = failure(&home.run(&["photos", "ml", "search", text]));
+        assert!(error.contains("supply search text"), "{error}");
+    }
+    let error = failure(&home.run(&["photos", "ml", "search"]));
+    assert!(error.contains("<TEXT>"), "{error}");
+    let error = failure(&home.run(&["photos", "ml", "search", "beach", "--limit", "0"]));
+    assert!(error.contains("--limit"), "{error}");
+    let error = failure(&home.run(&["--offline", "photos", "ml", "search", "beach"]));
+    assert!(
+        error.contains("the search model has not been downloaded; run the command online first"),
+        "{error}"
+    );
+    assert!(!home.dir.path().join("assets").exists());
+}
+
+#[test]
+fn ml_index_search_needs_machine_learning_on() {
+    let mut server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let directory = seed_ml_directory(&home);
+    let off = consent(&mut server, false, 1);
+
+    let error = failure(&home.run(&["photos", "ml", "search", "beach"]));
+    assert!(
+        error.contains(
+            "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to search your photos, or run `ente photos ml enable`"
+        ),
+        "{error}"
+    );
+    assert!(!directory.exists());
+    assert!(!home.dir.path().join("assets").exists());
+    off.assert();
+}

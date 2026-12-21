@@ -24,6 +24,7 @@ use ente_photos::{
     rewind::{self, RewindRequest, RewindState},
     similar_images::{self, Candidate, Group, People},
 };
+use ente_photos_ml::search::{ClipSimilarity, DEFAULT_MIN_SIMILARITY};
 use rusqlite::{ErrorCode, ffi};
 
 use crate::{
@@ -200,6 +201,11 @@ impl Cache {
         }
         eprintln!("cannot build the machine learning index ({error:#}); {fallback}");
         Ok(false)
+    }
+
+    /// Files whose CLIP results match a text embedding, best match first.
+    pub fn search(&self, embedding: &[f32]) -> Result<Vec<ClipSimilarity>> {
+        self.checked(self.store.search_clip(embedding, DEFAULT_MIN_SIMILARITY))
     }
 
     pub fn similar(

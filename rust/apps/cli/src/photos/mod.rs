@@ -6,6 +6,7 @@ pub mod ml;
 mod ml_cluster;
 mod ml_export;
 mod ml_index;
+mod ml_search;
 mod ml_status;
 mod pending;
 pub mod people;
@@ -89,6 +90,10 @@ async fn run_command(
                 "ml cluster requires network access; remove --offline"
             );
         }
+        PhotosCommand::Ml {
+            command: MlCommand::Search(_),
+            ..
+        } => ml_search::validate(options)?,
         PhotosCommand::People {
             command: PeopleCommand::Clusters(ref args),
             ..
@@ -364,6 +369,10 @@ fn consent_purpose(command: &PhotosCommand) -> &'static str {
             command: MlCommand::Cluster,
             ..
         } => "cluster faces",
+        PhotosCommand::Ml {
+            command: MlCommand::Search(_),
+            ..
+        } => "search your photos",
         PhotosCommand::Ml { .. } => "export machine learning data",
         PhotosCommand::People { .. } => "see people",
         _ if needs_ml(command) => "use Discover",
@@ -392,6 +401,10 @@ fn needs_ml(command: &PhotosCommand) -> bool {
 
 fn needs_people(command: &PhotosCommand) -> bool {
     match command {
+        PhotosCommand::Ml {
+            command: MlCommand::Search(_),
+            ..
+        } => false,
         PhotosCommand::People { .. }
         | PhotosCommand::Similar { .. }
         | PhotosCommand::Ml { .. }
@@ -750,6 +763,12 @@ async fn ml_command(
             ml_status::run(album_id, incomplete, cache, session, replica, options).await
         }
         MlCommand::Cluster => ml_cluster::run(incomplete, cache, session, replica, options).await,
+        MlCommand::Search(args) => {
+            ml_search::run(
+                &args, album_id, incomplete, cache, session, replica, options,
+            )
+            .await
+        }
         MlCommand::Index(_) | MlCommand::Enable | MlCommand::Disable => unreachable!(),
     }
 }

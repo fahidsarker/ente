@@ -463,6 +463,118 @@ async fn remote_ml(origin: &str, owner: &AuthenticatedAccount, file_id: i64, key
     serde_json::from_str(&json).unwrap()
 }
 
+/// Lets `home` use the models and runtime cached for the ente-ml tests.
+#[cfg(all(feature = "ml-assets", unix))]
+fn link_assets(home: &TestHome) -> std::path::PathBuf {
+    let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/assets");
+    fs::create_dir_all(&cache).unwrap();
+    std::os::unix::fs::symlink(&cache, home.dir.path().join("assets")).unwrap();
+    cache
+}
+
+#[cfg(all(feature = "ml-assets", unix))]
+#[test]
+fn ml_index_search_finds_the_best_matches_first() -> TestResult {
+    Museum::run_async(|origin| async move {
+        let email = format!("ml-search-{}@example.org", Uuid::new_v4());
+        let owner = create_account(&origin, &email).await;
+        let home = TestHome::new();
+        let assets = link_assets(&home);
+        login(&home, "photos", &email, &["--host", &origin]);
+        success(home.run(&["photos", "ml", "enable"]));
+
+        // Stand-ins for photos: what the text model makes of a phrase.
+        let model = ente_photos_ml::runtime::prepare_clip_text(&assets, |_| {}).await?;
+        let beach = ente_photos_ml::search::embed_text(&model, "a sunny beach")?;
+        let coast = ente_photos_ml::search::embed_text(&model, "a rocky coast by the sea")?;
+        drop(model);
+        let opposite: Vec<f32> = beach.iter().map(|value| -value).collect();
+
+        let (trips, trips_key) = create_album(&origin, &owner, "Trips", "album").await;
+        let (phone, phone_key) = create_album(&origin, &owner, "Phone", "album").await;
+        let mut files = Vec::new();
+        for (album, album_key, title, embedding) in [
+            (trips, &trips_key, "coast.jpg", Some(&coast)),
+            (trips, &trips_key, "beach.jpg", Some(&beach)),
+            (trips, &trips_key, "receipt.jpg", Some(&opposite)),
+            (phone, &phone_key, "also beach.jpg", Some(&beach)),
+            (phone, &phone_key, "a sunny beach.jpg", None),
+        ] {
+            let metadata =
+                json!({"title": title, "fileType": 0, "creationTime": 1_700_000_000_000_000i64});
+            let (file, key) = upload_fixture(
+                &origin,
+                &owner,
+                album,
+                album_key,
+                title.as_bytes(),
+                metadata,
+            )
+            .await;
+            if let Some(embedding) = embedding {
+                let mut body = crate::discover::encrypted_ml_data(
+                    &key,
+                    &json!({"clip": {"version": 1, "client": "ente-cli-search-test", "embedding": embedding}}),
+                );
+                body["fileID"] = json!(file);
+                body["type"] = json!("mldata");
+                api(Method::PUT, &origin, &owner, "/files/data")
+                    .json(&body)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+            }
+            files.push(file.to_string());
+        }
+
+        let search = [
+            "photos",
+            "ml",
+            "search",
+            "A sunny beach",
+            "--album",
+            "Trips",
+        ];
+        let found = home.json(&search);
+        assert_eq!(found.as_array().unwrap().len(), 2, "{found}");
+        assert_eq!(found[0]["id"], files[1], "{found}");
+        assert_eq!(found[0]["name"], "beach.jpg", "{found}");
+        assert_eq!(found[0]["albumIds"], json!([trips.to_string()]), "{found}");
+        assert!(found[0]["score"].as_f64().unwrap() > 0.99, "{found}");
+        assert_eq!(found[1]["id"], files[0], "{found}");
+        assert!(
+            (0.175..0.99).contains(&found[1]["score"].as_f64().unwrap()),
+            "{found}"
+        );
+
+        let everywhere = home.json(&["photos", "ml", "search", "a sunny beach"]);
+        let ids: Vec<&str> = everywhere
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 3, "{everywhere}");
+        assert!(ids[..2].contains(&files[1].as_str()), "{everywhere}");
+        assert!(ids[..2].contains(&files[3].as_str()), "{everywhere}");
+        assert_eq!(ids[2], files[0], "{everywhere}");
+
+        let mut offline = vec!["--offline"];
+        offline.extend(search);
+        assert_eq!(home.json(&offline), found);
+        offline.extend(["--limit", "1"]);
+        assert_eq!(home.json(&offline), json!([found[0]]));
+        let table = String::from_utf8(success(home.run(&search)).stdout)?;
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines[0].starts_with("ID"), "{table}");
+        assert!(lines[0].trim_end().ends_with("SCORE"), "{table}");
+        assert!(lines[1].contains("beach.jpg"), "{table}");
+        assert!(lines[1].trim_end().ends_with("1.000"), "{table}");
+        assert!(lines[2].contains("coast.jpg"), "{table}");
+        Ok(())
+    })
+}
+
 #[cfg(all(feature = "ml-assets", unix))]
 #[test]
 fn ml_index_indexes_photos_with_the_models() -> TestResult {
@@ -470,10 +582,7 @@ fn ml_index_indexes_photos_with_the_models() -> TestResult {
         let email = format!("ml-index-models-{}@example.org", Uuid::new_v4());
         let owner = create_account(&origin, &email).await;
         let home = TestHome::new();
-        // The models and runtime cached for the ente-ml tests.
-        let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/assets");
-        fs::create_dir_all(&cache).unwrap();
-        std::os::unix::fs::symlink(&cache, home.dir.path().join("assets")).unwrap();
+        link_assets(&home);
         login(&home, "photos", &email, &["--host", &origin]);
         success(home.run(&["photos", "ml", "enable"]));
 

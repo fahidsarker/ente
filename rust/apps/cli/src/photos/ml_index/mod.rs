@@ -50,7 +50,7 @@ const JOBS: usize = 4;
 /// Files in a row that fail with network errors before the run stops.
 const NETWORK_STREAK: usize = 10;
 const CLIENT: &str = concat!("io.ente.cli/", env!("CARGO_PKG_VERSION"));
-const STATIC_BUILD: &str = "this build of ente can't load the machine learning runtime (static Linux builds can't); build ente from source, or use a build linked against glibc";
+pub(super) const STATIC_BUILD: &str = "this build of ente can't load the machine learning runtime (static Linux builds can't); build ente from source, or use a build linked against glibc";
 const CONSENT_OFF: &str = "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to index your photos, or run `ente photos ml enable`";
 
 /// Why a run stopped before every file was tried.
