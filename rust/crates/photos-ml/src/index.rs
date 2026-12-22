@@ -7,15 +7,18 @@ use std::time::Duration;
 use ente_core::Session;
 use ente_core::http::{self, Http, RetryProfile};
 use ente_ml::error::{MlError, MlResult};
-use ente_ml::indexing::{self, AnalyzeImageRequest, AnalyzeImageResult, ImageSource};
+use ente_ml::indexing::{
+    self, AnalyzeImageRequest, AnalyzeImageResult, FaceDetectionMode, ImageSource,
+};
 use ente_photos::files;
 use ente_photos::ml_commit::{self, Indexed, IndexedFace, Upload};
-use ente_photos::ml_data::{self, MlData};
+use ente_photos::ml_data::{self, CliEnhance, FACES_MARKER_VERSION, MlData};
+use ente_photos::ml_db::FaceDetection as StoredDetection;
 use ente_photos::ml_db::{PET_ML_VERSION, PetBodyRow, PetFaceRow};
 use ente_photos::ml_store::{self, MlStore};
 use serde_json::json;
 
-use crate::batch::RemoteMlData;
+use crate::batch::{self, RemoteMlData};
 use crate::convert::{
     ConvertError, ConvertTool, JpegConverter, convert_to_jpeg, needs_jpeg_conversion,
 };
@@ -28,12 +31,20 @@ use crate::source::{Source, SourceError, fetch_source};
 pub const ML_INDEX_FLAG_RUNTIME_RUST: i64 = 1 << 0;
 pub const ML_INDEX_FLAG_COREML: i64 = 1 << 1;
 pub const ML_INDEX_FLAG_WEBGPU: i64 = 1 << 2;
+/// Set by the CLI only; the apps don't read it yet. Reserve it in
+/// `index-flags.ts` and `ml_versions.dart` before they use bit 3.
+pub const ML_INDEX_FLAG_CUDA: i64 = 1 << 3;
+
+/// Faces added to existing ones must overlap every existing face less than
+/// this (intersection over union).
+pub const ADDED_FACE_MAX_IOU: f64 = 0.3;
 
 /// Computes the wire `flags` bitmask for a Rust inference result.
-pub const fn index_flags(used_coreml: bool, used_webgpu: bool) -> i64 {
+pub const fn index_flags(used_coreml: bool, used_webgpu: bool, used_cuda: bool) -> i64 {
     ML_INDEX_FLAG_RUNTIME_RUST
         | if used_coreml { ML_INDEX_FLAG_COREML } else { 0 }
         | if used_webgpu { ML_INDEX_FLAG_WEBGPU } else { 0 }
+        | if used_cuda { ML_INDEX_FLAG_CUDA } else { 0 }
 }
 
 /// Caller-supplied options for indexing one file.
@@ -41,6 +52,21 @@ pub struct IndexOptions<'a> {
     pub client: &'a str,
     pub pets: bool,
     pub converter: Option<Arc<dyn JpegConverter>>,
+    /// Look for faces with tiled detection and mark the results; `None`
+    /// detects faces as the apps do.
+    pub faces: Option<FaceOptions<'a>>,
+}
+
+/// How faces are looked for beyond the apps' detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaceOptions<'a> {
+    /// Recorded in `cliEnhance.faces` (see [`crate::runtime::FaceDetector`]).
+    pub detector_id: &'a str,
+    /// Also add faces to files another device indexed, keeping their faces,
+    /// when they are not marked with `detector_id` yet.
+    pub override_existing: bool,
+    /// Whose files may be changed by `override_existing`.
+    pub user_id: i64,
 }
 
 /// Which inference stages still need to run for a file.
@@ -49,15 +75,32 @@ pub struct FilePlan {
     pub run_faces: bool,
     pub run_clip: bool,
     pub run_pets: bool,
+    /// Look for faces again and add the new ones to the remote faces.
+    pub upgrade_faces: bool,
+    /// Faces are looked for with tiled detection and marked.
+    pub tiled_faces: bool,
 }
 
 impl FilePlan {
     pub const fn needs_inference(self) -> bool {
-        self.run_faces || self.run_clip || self.run_pets
+        self.run_faces || self.run_clip || self.run_pets || self.upgrade_faces
     }
 
     pub const fn needs_upload(self) -> bool {
-        self.run_faces || self.run_clip
+        self.run_faces || self.run_clip || self.upgrade_faces
+    }
+
+    /// Whether the analysis looks for faces.
+    pub const fn detects_faces(self) -> bool {
+        self.run_faces || self.upgrade_faces
+    }
+
+    pub const fn face_detection(self) -> FaceDetectionMode {
+        if self.tiled_faces {
+            FaceDetectionMode::Tiled
+        } else {
+            FaceDetectionMode::Standard
+        }
     }
 }
 
@@ -71,7 +114,11 @@ pub struct IndexedStats {
     pub uploaded: bool,
     pub used_coreml: bool,
     pub used_webgpu: bool,
+    pub used_cuda: bool,
     pub flags: i64,
+    /// Faces were added to another device's faces; `face_count` counts the
+    /// added ones.
+    pub upgraded: bool,
 }
 
 /// Retryable network or transient server error (never recorded as permanently failed).
@@ -118,6 +165,10 @@ pub enum PermanentFailure {
     UploadRejected { status: u16 },
     #[error("invalid ML result: {0}")]
     InvalidResult(String),
+    /// The result would have more values than the apps read, such as after
+    /// many faces were added by earlier upgrades.
+    #[error("ML result too large: {0}")]
+    ResultTooLarge(String),
 }
 
 impl PermanentFailure {
@@ -137,6 +188,7 @@ impl PermanentFailure {
             Self::ConversionFailed(_) => "conversion_failed",
             Self::UploadRejected { .. } => "upload_rejected",
             Self::InvalidResult(_) => "invalid_result",
+            Self::ResultTooLarge(_) => "result_too_large",
         }
     }
 
@@ -147,6 +199,22 @@ impl PermanentFailure {
             _ => None,
         }
     }
+}
+
+/// Why a file was left as it was.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Skipped {
+    /// The existing faces were found in an image of another size, so new
+    /// faces could not be placed next to them.
+    #[error(
+        "the existing face data is for a {existing_width}x{existing_height} image, not {width}x{height}"
+    )]
+    FaceDimensionsDiffer {
+        existing_width: i64,
+        existing_height: i64,
+        width: i64,
+        height: i64,
+    },
 }
 
 /// Fatal error that stops the entire indexing run immediately.
@@ -167,6 +235,8 @@ pub enum FatalError {
 pub enum Outcome {
     Indexed(IndexedStats),
     AlreadyIndexed,
+    /// Nothing was changed for this file; later runs try it again.
+    Skipped(Skipped),
     Conflict,
     Retry(NetworkError),
     Permanent(PermanentFailure),
@@ -177,10 +247,12 @@ pub enum Outcome {
 /// and the local store's pet coverage.
 pub fn plan_file(
     store: &MlStore,
-    file_id: i64,
+    file: &IndexableFile,
     existing_remote: Option<&RemoteMlData>,
-    include_pets: bool,
+    options: &IndexOptions<'_>,
 ) -> ml_store::Result<FilePlan> {
+    let file_id = file.id;
+    let include_pets = options.pets;
     let parsed = existing_remote.and_then(|remote| remote.parsed.as_ref());
     let has_raw = existing_remote.is_some_and(|remote| remote.raw_json.is_some());
     let has_remote_faces = parsed.is_some_and(|data| data.faces.is_some());
@@ -197,11 +269,42 @@ pub fn plan_file(
             .db()
             .get_pet_faces_for_file_ids(&[file_id], PET_ML_VERSION)?
             .is_empty();
+    let upgrade_faces = options.faces.is_some_and(|faces| {
+        faces.override_existing
+            && !run_faces
+            && has_remote_faces
+            && file.owner_id == faces.user_id
+            && existing_remote.is_none_or(|remote| !remote.marks_faces_by(faces.detector_id))
+    });
     Ok(FilePlan {
         run_faces,
         run_clip,
         run_pets,
+        upgrade_faces,
+        tiled_faces: options.faces.is_some(),
     })
+}
+
+impl RemoteMlData {
+    /// The markers in this file's `mldata`.
+    pub fn cli_enhance(&self) -> CliEnhance {
+        self.raw_json
+            .as_deref()
+            .map(CliEnhance::from_json)
+            .unwrap_or_default()
+    }
+
+    /// The size of the image the remote faces were found in.
+    pub fn face_dimensions(&self) -> Option<(i64, i64)> {
+        self.raw_json.as_deref().and_then(ml_data::face_dimensions)
+    }
+
+    /// Whether `detector` already looked for this file's faces.
+    fn marks_faces_by(&self, detector: &str) -> bool {
+        self.cli_enhance().faces.is_some_and(|marker| {
+            marker.version == FACES_MARKER_VERSION && marker.detector == detector
+        })
+    }
 }
 
 /// Stores the remote face and/or CLIP parts from `existing_remote` that are
@@ -215,7 +318,9 @@ pub fn store_reused_remote_parts(
     let Some(parsed) = existing_remote.parsed.as_ref() else {
         return Ok(());
     };
-    let faces = (!plan.run_faces).then(|| parsed.faces.clone()).flatten();
+    let faces = (!plan.run_faces && !plan.upgrade_faces)
+        .then(|| parsed.faces.clone())
+        .flatten();
     let clip = (!plan.run_clip).then(|| parsed.clip.clone()).flatten();
     if faces.is_none() && clip.is_none() {
         return Ok(());
@@ -240,7 +345,7 @@ pub async fn index_file(
     existing_remote: Option<&RemoteMlData>,
     options: &IndexOptions<'_>,
 ) -> Outcome {
-    let plan = match prepare_plan(store, file.id, existing_remote, options.pets) {
+    let plan = match prepare_plan(store, file, existing_remote, options) {
         Ok(Some(plan)) => plan,
         Ok(None) => return Outcome::AlreadyIndexed,
         Err(error) => return Outcome::Fatal(error),
@@ -280,7 +385,7 @@ pub async fn analyze_and_commit(
     existing_remote: Option<&RemoteMlData>,
     options: &IndexOptions<'_>,
 ) -> Outcome {
-    let plan = match prepare_plan(store, file.id, existing_remote, options.pets) {
+    let plan = match prepare_plan(store, file, existing_remote, options) {
         Ok(Some(plan)) => plan,
         Ok(None) => return Outcome::AlreadyIndexed,
         Err(error) => return Outcome::Fatal(error),
@@ -306,11 +411,11 @@ pub async fn analyze_and_commit(
 
 fn prepare_plan(
     store: &MlStore,
-    file_id: i64,
+    file: &IndexableFile,
     existing_remote: Option<&RemoteMlData>,
-    include_pets: bool,
+    options: &IndexOptions<'_>,
 ) -> Result<Option<FilePlan>, FatalError> {
-    let plan = plan_file(store, file_id, existing_remote, include_pets)?;
+    let plan = plan_file(store, file, existing_remote, options)?;
     if !plan.needs_inference() {
         if let Some(remote) = existing_remote {
             store_reused_remote_parts(store, remote, plan)?;
@@ -360,8 +465,7 @@ where
         Err(outcome) => return outcome,
     };
 
-    let flags = index_flags(result.used_coreml, result.used_webgpu);
-    let face_count = result.faces.as_ref().map_or(0, Vec::len);
+    let flags = index_flags(result.used_coreml, result.used_webgpu, result.used_cuda);
 
     let pets = if ctx.plan.run_pets {
         match map_pets(ctx.file.id, &result) {
@@ -372,45 +476,24 @@ where
         None
     };
 
-    if ctx.plan.needs_upload() {
-        let indexed = match map_indexed(ctx.file.id, &result, ctx.plan.run_faces, ctx.plan.run_clip)
-        {
-            Ok(indexed) => indexed,
-            Err(failure) => return Outcome::Permanent(failure),
-        };
-        let upload = Upload {
-            key: &ctx.file.key,
-            existing: ctx
-                .existing_remote
-                .and_then(|remote| remote.raw_json.as_deref()),
-            client: ctx.options.client,
-            flags,
-            last_updated_at: match ctx.existing_remote {
-                Some(remote) => remote.updated_at,
-                None => Some(0),
-            },
-        };
-        let committed = match ctx.retry_profile {
-            Some(profile) => {
-                http::retry_if(
-                    profile,
-                    || ml_commit::commit(ctx.session, ctx.store, &indexed, &upload),
-                    is_retryable_commit_error,
-                )
-                .await
-            }
-            None => ml_commit::commit(ctx.session, ctx.store, &indexed, &upload).await,
-        };
-        if let Err(error) = committed {
-            return classify_commit_error(error);
+    let face_count = if ctx.plan.upgrade_faces {
+        match upgrade_faces(ctx, &result, flags).await {
+            Ok(added) => added,
+            Err(outcome) => return outcome,
         }
-    }
-
-    if let Some(remote) = ctx.existing_remote
-        && let Err(error) = store_reused_remote_parts(ctx.store, remote, ctx.plan)
-    {
-        return Outcome::Fatal(error);
-    }
+    } else {
+        if ctx.plan.needs_upload()
+            && let Err(outcome) = commit_new(ctx, &result, flags).await
+        {
+            return outcome;
+        }
+        if let Some(remote) = ctx.existing_remote
+            && let Err(error) = store_reused_remote_parts(ctx.store, remote, ctx.plan)
+        {
+            return Outcome::Fatal(error);
+        }
+        result.faces.as_ref().map_or(0, Vec::len)
+    };
 
     let (pet_face_count, pet_body_count) = if let Some((pet_faces, pet_bodies)) = pets {
         if let Err(error) = ctx.store.put_pets(ctx.file.id, &pet_faces, &pet_bodies) {
@@ -429,8 +512,248 @@ where
         uploaded: ctx.plan.needs_upload(),
         used_coreml: result.used_coreml,
         used_webgpu: result.used_webgpu,
+        used_cuda: result.used_cuda,
         flags,
+        upgraded: ctx.plan.upgrade_faces,
     })
+}
+
+async fn with_retry_profile<F, Fut, T>(
+    profile: Option<RetryProfile>,
+    operation: F,
+) -> Result<T, ml_commit::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ml_commit::Error>>,
+{
+    match profile {
+        Some(profile) => http::retry_if(profile, operation, is_retryable_commit_error).await,
+        None => {
+            let mut operation = operation;
+            operation().await
+        }
+    }
+}
+
+/// Uploads the computed parts merged into the existing `mldata`, marking
+/// faces found with tiled detection.
+async fn commit_new(
+    ctx: &CommitContext<'_>,
+    result: &AnalyzeImageResult,
+    flags: i64,
+) -> Result<(), Outcome> {
+    let indexed = map_indexed(ctx.file.id, result, ctx.plan.run_faces, ctx.plan.run_clip)
+        .map_err(Outcome::Permanent)?;
+    let upload = Upload {
+        key: &ctx.file.key,
+        existing: ctx
+            .existing_remote
+            .and_then(|remote| remote.raw_json.as_deref()),
+        client: ctx.options.client,
+        flags,
+        last_updated_at: match ctx.existing_remote {
+            Some(remote) => remote.updated_at,
+            None => Some(0),
+        },
+    };
+    let marker = ctx
+        .options
+        .faces
+        .filter(|_| ctx.plan.run_faces)
+        .map(|faces| faces.detector_id);
+    let (indexed, upload) = (&indexed, &upload);
+    with_retry_profile(ctx.retry_profile, || async move {
+        match marker {
+            Some(detector) => {
+                ml_commit::commit_with_faces_marker(
+                    ctx.session,
+                    ctx.store,
+                    indexed,
+                    upload,
+                    detector,
+                )
+                .await
+            }
+            None => ml_commit::commit(ctx.session, ctx.store, indexed, upload).await,
+        }
+    })
+    .await
+    .map_err(classify_commit_error)
+}
+
+/// Adds the faces in `result` that don't overlap a remote face to the remote
+/// faces, and marks the file. When another device writes the file's
+/// `mldata` meanwhile, fetches it and tries once more. Returns how many
+/// faces were added.
+async fn upgrade_faces(
+    ctx: &CommitContext<'_>,
+    result: &AnalyzeImageResult,
+    flags: i64,
+) -> Result<usize, Outcome> {
+    let mut refetched: Option<RemoteMlData> = None;
+    loop {
+        let Some(remote) = refetched.as_ref().or(ctx.existing_remote) else {
+            return Err(Outcome::Conflict);
+        };
+        let committed = commit_upgrade(ctx, remote, result, flags).await;
+        match committed {
+            Err(UpgradeError::Commit(ml_commit::Error::Data(ml_data::Error::Conflict(_))))
+                if refetched.is_none() =>
+            {
+                let latest = refetch(ctx).await?;
+                let plan = plan_file(ctx.store, ctx.file, Some(&latest), ctx.options)
+                    .map_err(|error| Outcome::Fatal(FatalError::Store(error)))?;
+                // Another run added the faces meanwhile.
+                if !plan.run_faces && !plan.run_clip && !plan.upgrade_faces {
+                    store_reused_remote_parts(ctx.store, &latest, plan).map_err(Outcome::Fatal)?;
+                    return Err(Outcome::AlreadyIndexed);
+                }
+                // What is there changed otherwise; the next run plans again.
+                if !plan.upgrade_faces || plan.run_clip != ctx.plan.run_clip {
+                    return Err(Outcome::Conflict);
+                }
+                refetched = Some(latest);
+            }
+            Err(UpgradeError::Commit(error)) => return Err(classify_commit_error(error)),
+            Err(UpgradeError::Outcome(outcome @ Outcome::Skipped(_))) => {
+                // Nothing is written; this device keeps the remote faces.
+                let unchanged = FilePlan {
+                    upgrade_faces: false,
+                    ..ctx.plan
+                };
+                store_reused_remote_parts(ctx.store, remote, unchanged).map_err(Outcome::Fatal)?;
+                return Err(outcome);
+            }
+            Err(UpgradeError::Outcome(outcome)) => return Err(outcome),
+            Ok(added) => {
+                store_reused_remote_parts(ctx.store, remote, ctx.plan).map_err(Outcome::Fatal)?;
+                return Ok(added);
+            }
+        }
+    }
+}
+
+enum UpgradeError {
+    Commit(ml_commit::Error),
+    Outcome(Outcome),
+}
+
+async fn refetch(ctx: &CommitContext<'_>) -> Result<RemoteMlData, Outcome> {
+    let mut fetched = batch::fetch_batch(ctx.session, std::slice::from_ref(ctx.file))
+        .await
+        .map_err(|error| match error {
+            ml_data::Error::Http(http) => {
+                classify_commit_error(ml_commit::Error::Data(ml_data::Error::Http(http)))
+            }
+            error => Outcome::Permanent(PermanentFailure::InvalidResult(error.to_string())),
+        })?;
+    if fetched.unavailable.contains(&ctx.file.id) {
+        return Err(Outcome::Retry(NetworkError::RemoteDataUnavailable));
+    }
+    fetched.found.remove(&ctx.file.id).ok_or(Outcome::Conflict)
+}
+
+async fn commit_upgrade(
+    ctx: &CommitContext<'_>,
+    remote: &RemoteMlData,
+    result: &AnalyzeImageResult,
+    flags: i64,
+) -> Result<usize, UpgradeError> {
+    let existing = remote
+        .parsed
+        .as_ref()
+        .and_then(|parsed| parsed.faces.as_deref())
+        .ok_or(UpgradeError::Outcome(Outcome::Conflict))?;
+    let indexed = map_indexed(ctx.file.id, result, true, ctx.plan.run_clip)
+        .map_err(|failure| UpgradeError::Outcome(Outcome::Permanent(failure)))?;
+    let added = faces_to_add(existing, remote.face_dimensions(), &indexed)
+        .map_err(|skipped| UpgradeError::Outcome(Outcome::Skipped(skipped)))?;
+    let detector = ctx
+        .options
+        .faces
+        .map(|faces| faces.detector_id)
+        .ok_or(UpgradeError::Outcome(Outcome::AlreadyIndexed))?;
+    let indexed = Indexed {
+        faces: None,
+        ..indexed
+    };
+    let upload = Upload {
+        key: &ctx.file.key,
+        existing: remote.raw_json.as_deref(),
+        client: ctx.options.client,
+        flags,
+        last_updated_at: remote.updated_at,
+    };
+    with_retry_profile(ctx.retry_profile, || {
+        ml_commit::commit_added_faces(ctx.session, ctx.store, &indexed, &added, &upload, detector)
+    })
+    .await
+    .map_err(UpgradeError::Commit)?;
+    Ok(added.len())
+}
+
+/// The faces of `indexed` to add to the `existing` faces: those overlapping
+/// no existing face. The existing faces must have been found in an image of
+/// the same size (`existing_size`, from their face part).
+pub fn faces_to_add(
+    existing: &[ente_photos::ml_db::FaceRow],
+    existing_size: Option<(i64, i64)>,
+    indexed: &Indexed,
+) -> Result<Vec<IndexedFace>, Skipped> {
+    let (existing_width, existing_height) = existing_size.unwrap_or((0, 0));
+    if (existing_width, existing_height) != (indexed.width, indexed.height) {
+        return Err(Skipped::FaceDimensionsDiffer {
+            existing_width,
+            existing_height,
+            width: indexed.width,
+            height: indexed.height,
+        });
+    }
+    let boxes: Vec<[f64; 4]> = existing
+        .iter()
+        .filter_map(|face| serde_json::from_str::<StoredDetection>(&face.detection_json).ok())
+        .map(|detection| {
+            let bounds = detection.bounds;
+            [
+                bounds.x,
+                bounds.y,
+                bounds.x + bounds.width,
+                bounds.y + bounds.height,
+            ]
+        })
+        .collect();
+    Ok(indexed
+        .faces
+        .iter()
+        .flatten()
+        .filter(|face| {
+            let candidate = face.box_xyxy.map(f64::from);
+            boxes
+                .iter()
+                .all(|existing| iou(existing, &candidate) < ADDED_FACE_MAX_IOU)
+        })
+        .map(|face| IndexedFace {
+            face_id: face.face_id.clone(),
+            box_xyxy: face.box_xyxy,
+            landmarks: face.landmarks.clone(),
+            score: face.score,
+            blur: face.blur,
+            embedding: face.embedding.clone(),
+        })
+        .collect())
+}
+
+fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+    let area = |r: &[f64; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let width = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let height = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    let intersection = width * height;
+    let union = area(a) + area(b) - intersection;
+    if union > 0.0 {
+        intersection / union
+    } else {
+        0.0
+    }
 }
 
 async fn analyze_with_fallback<F, Fut>(
@@ -461,10 +784,11 @@ where
     let request = AnalyzeImageRequest {
         file_id,
         source: ImageSource::Bytes(source.bytes),
-        run_faces: plan.run_faces,
+        run_faces: plan.detects_faces(),
         run_clip: plan.run_clip,
         run_pets: plan.run_pets,
         generate_face_crops: false,
+        face_detection: plan.face_detection(),
         model_paths: model_paths.clone(),
     };
     let error = match analyze(request).await {
@@ -498,10 +822,11 @@ where
     let retry_request = AnalyzeImageRequest {
         file_id,
         source: ImageSource::Bytes(jpeg_bytes),
-        run_faces: plan.run_faces,
+        run_faces: plan.detects_faces(),
         run_clip: plan.run_clip,
         run_pets: plan.run_pets,
         generate_face_crops: false,
+        face_detection: plan.face_detection(),
         model_paths,
     };
     analyze(retry_request).await.map_err(classify_ml_error)
@@ -779,6 +1104,9 @@ pub fn classify_commit_error(error: ml_commit::Error) -> Outcome {
             _ => Outcome::Retry(NetworkError::Http(http.to_string())),
         },
         ml_commit::Error::Store(error) => Outcome::Fatal(FatalError::Store(error)),
+        error @ ml_commit::Error::TooManyValues(_) => {
+            Outcome::Permanent(PermanentFailure::ResultTooLarge(error.to_string()))
+        }
         other => Outcome::Permanent(PermanentFailure::InvalidResult(other.to_string())),
     }
 }
@@ -806,6 +1134,803 @@ mod tests {
 
     use super::*;
     use crate::test_session as session;
+
+    const DETECTOR: &str = "tiled-v1";
+
+    fn face_options(override_existing: bool, user_id: i64) -> IndexOptions<'static> {
+        IndexOptions {
+            faces: Some(FaceOptions {
+                detector_id: DETECTOR,
+                override_existing,
+                user_id,
+            }),
+            ..plain_options()
+        }
+    }
+
+    /// `mldata` as a phone writes it: two faces in a 4000x3000 photo.
+    fn phone_json(file_id: i64, faces: Value, extra: Value) -> Vec<u8> {
+        let mut data = json!({
+            "face": {"version": 1, "client": "io.ente.photos/1.2", "width": 4000, "height": 3000, "faces": faces},
+            "clip": {"version": 1, "client": "io.ente.photos/1.2", "embedding": clip_vec()},
+        });
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            data[key] = value.clone();
+        }
+        let _ = file_id;
+        serde_json::to_vec(&data).unwrap()
+    }
+
+    fn phone_face(file_id: i64, index: usize, box_xywh: [f64; 4]) -> Value {
+        let [x, y, width, height] = box_xywh;
+        json!({
+            "faceID": format!("{file_id}_{index}"),
+            "embedding": [0.5, -0.25, 0.125],
+            "detection": {
+                "box": {"x": x, "y": y, "width": width, "height": height},
+                "landmarks": [
+                    {"x": x + 0.2 * width, "y": y + 0.3 * height},
+                    {"x": x + 0.8 * width, "y": y + 0.3 * height},
+                    {"x": x + 0.5 * width, "y": y + 0.5 * height},
+                    {"x": x + 0.3 * width, "y": y + 0.8 * height},
+                    {"x": x + 0.7 * width, "y": y + 0.8 * height},
+                ],
+            },
+            "score": 0.9,
+            "blur": 120.0,
+        })
+    }
+
+    fn phone_faces(file_id: i64) -> Value {
+        json!([
+            phone_face(file_id, 1, [0.1, 0.2, 0.3, 0.5]),
+            phone_face(file_id, 2, [0.6, 0.2, 0.2, 0.3]),
+        ])
+    }
+
+    fn remote_of(file_id: i64, raw: Vec<u8>, updated_at: i64) -> RemoteMlData {
+        RemoteMlData {
+            parsed: Some(MlData::from_json(file_id, &raw).unwrap()),
+            raw_json: Some(raw),
+            updated_at: Some(updated_at),
+        }
+    }
+
+    fn detected(file_id: i64, box_xyxy: [f32; 4]) -> FaceResult {
+        let [x_min, y_min, x_max, y_max] = box_xyxy;
+        let mut face = sample_face(file_id);
+        face.face_id = format!("{file_id}_new_{x_min}_{y_min}");
+        face.detection.box_xyxy = box_xyxy;
+        face.detection.keypoints = [
+            [x_min + 0.2 * (x_max - x_min), y_min + 0.3 * (y_max - y_min)],
+            [x_min + 0.8 * (x_max - x_min), y_min + 0.3 * (y_max - y_min)],
+            [x_min + 0.5 * (x_max - x_min), y_min + 0.5 * (y_max - y_min)],
+            [x_min + 0.3 * (x_max - x_min), y_min + 0.8 * (y_max - y_min)],
+            [x_min + 0.7 * (x_max - x_min), y_min + 0.8 * (y_max - y_min)],
+        ];
+        face
+    }
+
+    fn opened(body: &Mutex<Option<Vec<u8>>>, key: &Key) -> Value {
+        let body = body.lock().unwrap().clone().unwrap();
+        let sealed: ml_data::Sealed = serde_json::from_slice(&body).unwrap();
+        serde_json::from_slice(&sealed.open_json(key).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn faces_are_upgraded_only_with_override_for_owned_files_without_the_marker() {
+        let dir = TempDir::new().unwrap();
+        let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+        let file = candidate(30, "a.jpg");
+        let phone = remote_of(30, phone_json(30, phone_faces(30), json!({})), 1);
+        let marked = |detector: &str, version: i64| {
+            remote_of(
+                30,
+                phone_json(
+                    30,
+                    phone_faces(30),
+                    json!({"cliEnhance": {"faces": {"version": version, "detector": detector}}}),
+                ),
+                1,
+            )
+        };
+        let plan = |remote: Option<&RemoteMlData>, options: &IndexOptions<'_>| {
+            plan_file(&store, &file, remote, options).unwrap()
+        };
+
+        let untouched = plan(Some(&phone), &plain_options());
+        assert!(!untouched.needs_inference() && !untouched.tiled_faces);
+        let without_override = plan(Some(&phone), &face_options(false, 7));
+        assert!(!without_override.needs_inference());
+        assert!(without_override.tiled_faces);
+
+        let upgrade = plan(Some(&phone), &face_options(true, 7));
+        assert_eq!(
+            upgrade,
+            FilePlan {
+                run_faces: false,
+                run_clip: false,
+                run_pets: false,
+                upgrade_faces: true,
+                tiled_faces: true,
+            }
+        );
+        assert!(upgrade.needs_inference() && upgrade.needs_upload() && upgrade.detects_faces());
+        assert_eq!(upgrade.face_detection(), FaceDetectionMode::Tiled);
+        assert!(!plan(Some(&marked(DETECTOR, 1)), &face_options(true, 7)).upgrade_faces);
+        assert!(
+            plan(
+                Some(&marked("custom:0123456789ab", 1)),
+                &face_options(true, 7)
+            )
+            .upgrade_faces
+        );
+        assert!(plan(Some(&marked(DETECTOR, 2)), &face_options(true, 7)).upgrade_faces);
+        // Files of other people are never changed.
+        assert!(!plan(Some(&phone), &face_options(true, 8)).upgrade_faces);
+
+        // Files without remote faces are indexed, not upgraded.
+        let new_file = plan(None, &face_options(true, 7));
+        assert!(new_file.run_faces && new_file.run_clip && !new_file.upgrade_faces);
+        assert_eq!(new_file.face_detection(), FaceDetectionMode::Tiled);
+        assert_eq!(
+            plan(None, &plain_options()).face_detection(),
+            FaceDetectionMode::Standard
+        );
+    }
+
+    #[test]
+    fn faces_overlapping_an_existing_face_are_not_added() {
+        let existing = MlData::from_json(31, &phone_json(31, phone_faces(31), json!({})))
+            .unwrap()
+            .faces
+            .unwrap();
+        let indexed = |width: i64, height: i64, faces: Vec<[f32; 4]>| Indexed {
+            file_id: 31,
+            width,
+            height,
+            faces: Some(
+                faces
+                    .into_iter()
+                    .map(|box_xyxy| IndexedFace {
+                        face_id: format!("31_{}", box_xyxy[0]),
+                        box_xyxy,
+                        landmarks: vec![[0.5, 0.5]; 5],
+                        score: 0.8,
+                        blur: 100.0,
+                        embedding: vec![0.1],
+                    })
+                    .collect(),
+            ),
+            clip: None,
+        };
+
+        let added = faces_to_add(
+            &existing,
+            Some((4000, 3000)),
+            &indexed(
+                4000,
+                3000,
+                vec![
+                    // The first phone face again.
+                    [0.1, 0.2, 0.4, 0.7],
+                    // Overlapping the second one by an IoU of 0.45.
+                    [0.65, 0.25, 0.85, 0.55],
+                    // Overlapping it by an IoU of 0.2.
+                    [0.7, 0.3, 0.9, 0.6],
+                    // Apart from both.
+                    [0.4, 0.8, 0.45, 0.9],
+                ],
+            ),
+        )
+        .unwrap();
+        let boxes: Vec<[f32; 4]> = added.iter().map(|face| face.box_xyxy).collect();
+        assert_eq!(boxes, [[0.7, 0.3, 0.9, 0.6], [0.4, 0.8, 0.45, 0.9]]);
+
+        assert_eq!(
+            faces_to_add(
+                &existing,
+                Some((4000, 3000)),
+                &indexed(3000, 4000, vec![[0.4, 0.8, 0.45, 0.9]])
+            )
+            .err(),
+            Some(Skipped::FaceDimensionsDiffer {
+                existing_width: 4000,
+                existing_height: 3000,
+                width: 3000,
+                height: 4000,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_adds_faces_after_the_existing_ones_and_marks_the_file() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let dir = TempDir::new().unwrap();
+        let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+        let file = candidate(32, "a.jpg");
+        let raw = phone_json(32, phone_faces(32), json!({"futureKey": {"kept": true}}));
+        let remote = remote_of(32, raw.clone(), 77);
+        let body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let capture = body.clone();
+        let put = server
+            .mock("PUT", "/files/data")
+            .match_body(Matcher::PartialJson(
+                json!({"fileID": 32, "lastUpdatedAt": 77}),
+            ))
+            .with_body_from_request(move |req| {
+                *capture.lock().unwrap() = Some(req.body().unwrap().clone());
+                Vec::new()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let options = face_options(true, 7);
+        let plan = plan_file(&store, &file, Some(&remote), &options).unwrap();
+        let ctx = CommitContext {
+            session: &session,
+            store: &store,
+            file: &file,
+            existing_remote: Some(&remote),
+            plan,
+            options: &options,
+            retry_profile: None,
+        };
+
+        let outcome = analyze_and_commit_with(
+            &ctx,
+            ModelPaths::default(),
+            Source {
+                bytes: b"img".to_vec(),
+                extension: Some("jpg".to_owned()),
+            },
+            |req| async move {
+                assert!(req.run_faces && !req.run_clip);
+                assert_eq!(req.face_detection, FaceDetectionMode::Tiled);
+                Ok(sample_analysis(
+                    32,
+                    Some(vec![
+                        detected(32, [0.1, 0.2, 0.4, 0.7]),
+                        detected(32, [0.4, 0.8, 0.45, 0.9]),
+                    ]),
+                    None,
+                    false,
+                ))
+            },
+        )
+        .await;
+
+        let Outcome::Indexed(stats) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(stats.upgraded && stats.uploaded);
+        assert_eq!(stats.face_count, 1);
+        put.assert_async().await;
+        let written = opened(&body, &file.key);
+        let before: Value = serde_json::from_slice(&raw).unwrap();
+        let faces = written["face"]["faces"].as_array().unwrap();
+        assert_eq!(faces.len(), 3);
+        assert_eq!(faces[..2], before["face"]["faces"].as_array().unwrap()[..]);
+        assert_eq!(faces[2]["faceID"], "32_new_0.4_0.8");
+        for key in ["client", "width", "height", "version"] {
+            assert_eq!(written["face"][key], before["face"][key], "{key}");
+        }
+        assert_eq!(written["clip"], before["clip"]);
+        assert_eq!(written["futureKey"], json!({"kept": true}));
+        assert_eq!(
+            written["cliEnhance"],
+            json!({"faces": {"version": 1, "detector": DETECTOR}})
+        );
+        let stored = store
+            .db()
+            .get_faces_for_file_ids(&[32], FACE_ML_VERSION)
+            .unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(
+            store
+                .db()
+                .get_clip_embeddings_for_file_ids_from_version(&[32], CLIP_ML_VERSION)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Runs an upgrade of `file` against `remote`, finding `found`, and
+    /// returns the outcome and the `mldata` uploaded, if any.
+    async fn upgrade_with(
+        server: &mut Server,
+        store: &MlStore,
+        file: &IndexableFile,
+        remote: &RemoteMlData,
+        found: Vec<FaceResult>,
+    ) -> (Outcome, Option<Value>) {
+        let session = session(server.url());
+        let body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let capture = body.clone();
+        let _put = server
+            .mock("PUT", "/files/data")
+            .with_body_from_request(move |req| {
+                *capture.lock().unwrap() = Some(req.body().unwrap().clone());
+                Vec::new()
+            })
+            .create_async()
+            .await;
+        let options = face_options(true, 7);
+        let ctx = CommitContext {
+            session: &session,
+            store,
+            file,
+            existing_remote: Some(remote),
+            plan: plan_file(store, file, Some(remote), &options).unwrap(),
+            options: &options,
+            retry_profile: None,
+        };
+        let id = file.id;
+        let outcome = analyze_and_commit_with(
+            &ctx,
+            ModelPaths::default(),
+            Source {
+                bytes: b"img".to_vec(),
+                extension: Some("jpg".to_owned()),
+            },
+            move |_| {
+                let found = found.clone();
+                async move { Ok(sample_analysis(id, Some(found), None, false)) }
+            },
+        )
+        .await;
+        let sent = body.lock().unwrap().is_some();
+        (outcome, sent.then(|| opened(&body, &file.key)))
+    }
+
+    #[tokio::test]
+    async fn an_empty_face_list_is_upgraded_with_the_size_of_its_face_part() {
+        let mut server = Server::new_async().await;
+        let dir = TempDir::new().unwrap();
+        let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+        let file = candidate(37, "a.jpg");
+        let remote = remote_of(37, phone_json(37, json!([]), json!({})), 3);
+
+        let (outcome, uploaded) = upgrade_with(
+            &mut server,
+            &store,
+            &file,
+            &remote,
+            vec![detected(37, [0.4, 0.8, 0.45, 0.9])],
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Indexed(IndexedStats {
+                    upgraded: true,
+                    face_count: 1,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+        let uploaded = uploaded.unwrap();
+        assert_eq!(uploaded["face"]["faces"].as_array().unwrap().len(), 1);
+        assert_eq!(uploaded["cliEnhance"]["faces"]["detector"], DETECTOR);
+
+        let (outcome, uploaded) = upgrade_with(
+            &mut server,
+            &store,
+            &candidate(37, "a.jpg"),
+            &remote,
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Indexed(IndexedStats {
+                    upgraded: true,
+                    face_count: 0,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+        let uploaded = uploaded.unwrap();
+        assert_eq!(uploaded["face"]["faces"], json!([]));
+        assert_eq!(uploaded["cliEnhance"]["faces"]["detector"], DETECTOR);
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_after_a_conflict_keeps_what_the_other_device_wrote() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let dir = TempDir::new().unwrap();
+        let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+        let file = candidate(38, "a.jpg");
+        let remote = remote_of(38, phone_json(38, phone_faces(38), json!({})), 1);
+        let concurrent = phone_json(
+            38,
+            json!([
+                phone_face(38, 1, [0.1, 0.2, 0.3, 0.5]),
+                phone_face(38, 2, [0.6, 0.2, 0.2, 0.3]),
+                phone_face(38, 3, [0.05, 0.75, 0.1, 0.15]),
+            ]),
+            json!({"futureKey": {"from": "the other device"}}),
+        );
+        let stale = server
+            .mock("PUT", "/files/data")
+            .match_body(Matcher::PartialJson(json!({"lastUpdatedAt": 1})))
+            .with_status(409)
+            .expect(1)
+            .create_async()
+            .await;
+        let body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let capture = body.clone();
+        let current = server
+            .mock("PUT", "/files/data")
+            .match_body(Matcher::PartialJson(json!({"lastUpdatedAt": 2})))
+            .with_body_from_request(move |req| {
+                *capture.lock().unwrap() = Some(req.body().unwrap().clone());
+                Vec::new()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let fetch = server
+            .mock("POST", "/files/data/fetch")
+            .with_body(
+                json!({"data": [crate::batch::tests::seal_payload(38, &file.key, &concurrent, 2)]})
+                    .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let options = face_options(true, 7);
+        let ctx = CommitContext {
+            session: &session,
+            store: &store,
+            file: &file,
+            existing_remote: Some(&remote),
+            plan: plan_file(&store, &file, Some(&remote), &options).unwrap(),
+            options: &options,
+            retry_profile: None,
+        };
+
+        let outcome = analyze_and_commit_with(
+            &ctx,
+            ModelPaths::default(),
+            Source {
+                bytes: b"img".to_vec(),
+                extension: Some("jpg".to_owned()),
+            },
+            |_| async move {
+                Ok(sample_analysis(
+                    38,
+                    Some(vec![
+                        // The face the other device found meanwhile.
+                        detected(38, [0.05, 0.75, 0.15, 0.9]),
+                        detected(38, [0.4, 0.8, 0.45, 0.9]),
+                    ]),
+                    None,
+                    false,
+                ))
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Indexed(IndexedStats {
+                    upgraded: true,
+                    face_count: 1,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+        stale.assert_async().await;
+        fetch.assert_async().await;
+        current.assert_async().await;
+        let written = opened(&body, &file.key);
+        let other: Value = serde_json::from_slice(&concurrent).unwrap();
+        let faces = written["face"]["faces"].as_array().unwrap();
+        assert_eq!(faces[..3], other["face"]["faces"].as_array().unwrap()[..]);
+        assert_eq!(faces.len(), 4);
+        assert_eq!(written["futureKey"], json!({"from": "the other device"}));
+        assert_eq!(written["cliEnhance"]["faces"]["detector"], DETECTOR);
+        assert_eq!(
+            store
+                .db()
+                .get_faces_for_file_ids(&[38], FACE_ML_VERSION)
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_skips_face_data_of_another_image_size() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let dir = TempDir::new().unwrap();
+        let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+        let file = candidate(33, "a.jpg");
+        let remote = remote_of(33, phone_json(33, phone_faces(33), json!({})), 5);
+        let put = server
+            .mock("PUT", "/files/data")
+            .expect(0)
+            .create_async()
+            .await;
+        let options = face_options(true, 7);
+        let ctx = CommitContext {
+            session: &session,
+            store: &store,
+            file: &file,
+            existing_remote: Some(&remote),
+            plan: plan_file(&store, &file, Some(&remote), &options).unwrap(),
+            options: &options,
+            retry_profile: None,
+        };
+
+        let outcome = analyze_and_commit_with(
+            &ctx,
+            ModelPaths::default(),
+            Source {
+                bytes: b"img".to_vec(),
+                extension: Some("jpg".to_owned()),
+            },
+            |_| async move {
+                let mut result = sample_analysis(
+                    33,
+                    Some(vec![detected(33, [0.4, 0.8, 0.45, 0.9])]),
+                    None,
+                    false,
+                );
+                result.decoded_image_size = Dimensions {
+                    width: 3000,
+                    height: 4000,
+                };
+                Ok(result)
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Skipped(Skipped::FaceDimensionsDiffer { .. })
+            ),
+            "{outcome:?}"
+        );
+        put.assert_async().await;
+        // This device keeps the faces the phone found.
+        assert_eq!(
+            store
+                .db()
+                .get_faces_for_file_ids(&[33], FACE_ML_VERSION)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_tries_once_more_after_a_conflict_then_leaves_the_file() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let dir = TempDir::new().unwrap();
+        let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+        let file = candidate(34, "a.jpg");
+        let raw = phone_json(34, phone_faces(34), json!({}));
+        let remote = remote_of(34, raw.clone(), 1);
+        let mut conflicts = Vec::new();
+        for updated_at in [1, 2] {
+            conflicts.push(
+                server
+                    .mock("PUT", "/files/data")
+                    .match_body(Matcher::PartialJson(
+                        json!({"fileID": 34, "lastUpdatedAt": updated_at}),
+                    ))
+                    .with_status(409)
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+        let fetch = server
+            .mock("POST", "/files/data/fetch")
+            .match_body(Matcher::PartialJson(json!({"fileIDs": [34]})))
+            .with_body(
+                json!({"data": [crate::batch::tests::seal_payload(34, &file.key, &raw, 2)]})
+                    .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let options = face_options(true, 7);
+        let ctx = CommitContext {
+            session: &session,
+            store: &store,
+            file: &file,
+            existing_remote: Some(&remote),
+            plan: plan_file(&store, &file, Some(&remote), &options).unwrap(),
+            options: &options,
+            retry_profile: None,
+        };
+
+        let outcome = analyze_and_commit_with(
+            &ctx,
+            ModelPaths::default(),
+            Source {
+                bytes: b"img".to_vec(),
+                extension: Some("jpg".to_owned()),
+            },
+            |_| async move {
+                Ok(sample_analysis(
+                    34,
+                    Some(vec![detected(34, [0.4, 0.8, 0.45, 0.9])]),
+                    None,
+                    false,
+                ))
+            },
+        )
+        .await;
+
+        assert!(matches!(outcome, Outcome::Conflict), "{outcome:?}");
+        fetch.assert_async().await;
+        for conflict in conflicts {
+            conflict.assert_async().await;
+        }
+        assert!(
+            store
+                .db()
+                .get_faces_for_file_ids(&[34], FACE_ML_VERSION)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conflict_with_an_upgrade_by_another_run_settles_the_file() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let dir = TempDir::new().unwrap();
+        let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+        let file = candidate(35, "a.jpg");
+        let remote = remote_of(35, phone_json(35, phone_faces(35), json!({})), 1);
+        let upgraded = phone_json(
+            35,
+            phone_faces(35),
+            json!({"cliEnhance": {"faces": {"version": 1, "detector": DETECTOR}}}),
+        );
+        let put = server
+            .mock("PUT", "/files/data")
+            .with_status(409)
+            .expect(1)
+            .create_async()
+            .await;
+        let fetch = server
+            .mock("POST", "/files/data/fetch")
+            .with_body(
+                json!({"data": [crate::batch::tests::seal_payload(35, &file.key, &upgraded, 2)]})
+                    .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let options = face_options(true, 7);
+        let ctx = CommitContext {
+            session: &session,
+            store: &store,
+            file: &file,
+            existing_remote: Some(&remote),
+            plan: plan_file(&store, &file, Some(&remote), &options).unwrap(),
+            options: &options,
+            retry_profile: None,
+        };
+
+        let outcome = analyze_and_commit_with(
+            &ctx,
+            ModelPaths::default(),
+            Source {
+                bytes: b"img".to_vec(),
+                extension: Some("jpg".to_owned()),
+            },
+            |_| async move {
+                Ok(sample_analysis(
+                    35,
+                    Some(vec![detected(35, [0.4, 0.8, 0.45, 0.9])]),
+                    None,
+                    false,
+                ))
+            },
+        )
+        .await;
+
+        assert!(matches!(outcome, Outcome::AlreadyIndexed), "{outcome:?}");
+        put.assert_async().await;
+        fetch.assert_async().await;
+        assert_eq!(
+            store
+                .db()
+                .get_faces_for_file_ids(&[35], FACE_ML_VERSION)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn new_files_get_tiled_faces_and_the_marker() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let dir = TempDir::new().unwrap();
+        let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+        let file = candidate(36, "a.jpg");
+        let body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let capture = body.clone();
+        let put = server
+            .mock("PUT", "/files/data")
+            .with_body_from_request(move |req| {
+                *capture.lock().unwrap() = Some(req.body().unwrap().clone());
+                Vec::new()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let options = face_options(false, 7);
+        let ctx = CommitContext {
+            session: &session,
+            store: &store,
+            file: &file,
+            existing_remote: None,
+            plan: plan_file(&store, &file, None, &options).unwrap(),
+            options: &options,
+            retry_profile: None,
+        };
+
+        let outcome = analyze_and_commit_with(
+            &ctx,
+            ModelPaths::default(),
+            Source {
+                bytes: b"img".to_vec(),
+                extension: Some("jpg".to_owned()),
+            },
+            |req| async move {
+                assert_eq!(req.face_detection, FaceDetectionMode::Tiled);
+                Ok(sample_analysis(
+                    36,
+                    Some(vec![sample_face(36)]),
+                    Some(clip_vec()),
+                    false,
+                ))
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            Outcome::Indexed(IndexedStats {
+                upgraded: false,
+                face_count: 1,
+                ..
+            })
+        ));
+        put.assert_async().await;
+        let written = opened(&body, &file.key);
+        assert_eq!(written["cliEnhance"]["faces"]["detector"], DETECTOR);
+        assert_eq!(written["face"]["faces"].as_array().unwrap().len(), 1);
+    }
+
+    fn plain_options() -> IndexOptions<'static> {
+        IndexOptions {
+            client: "io.ente.cli/test",
+            pets: false,
+            converter: None,
+            faces: None,
+        }
+    }
 
     fn candidate(id: i64, name: &str) -> IndexableFile {
         IndexableFile {
@@ -896,15 +2021,17 @@ mod tests {
             used_coreml: true,
             used_webgpu: false,
             used_litert: false,
+            used_cuda: false,
         }
     }
 
     #[test]
     fn flag_bits_match_desktop_index_flags() {
-        assert_eq!(index_flags(false, false), 1);
-        assert_eq!(index_flags(true, false), 3);
-        assert_eq!(index_flags(false, true), 5);
-        assert_eq!(index_flags(true, true), 7);
+        assert_eq!(index_flags(false, false, false), 1);
+        assert_eq!(index_flags(true, false, false), 3);
+        assert_eq!(index_flags(false, true, false), 5);
+        assert_eq!(index_flags(true, true, false), 7);
+        assert_eq!(index_flags(false, false, true), 9);
     }
 
     #[test]
@@ -948,6 +2075,10 @@ mod tests {
             path: "/files/data".to_owned(),
         };
 
+        assert!(matches!(
+            classify_commit_error(ml_commit::Error::TooManyValues("face")),
+            Outcome::Permanent(PermanentFailure::ResultTooLarge(_))
+        ));
         // 409 -> Conflict
         assert!(matches!(
             classify_commit_error(ml_commit::Error::Data(ml_data::Error::Conflict(7))),
@@ -1042,9 +2173,10 @@ mod tests {
             client: "io.ente.cli/test",
             pets: false,
             converter: None,
+            faces: None,
         };
         assert_eq!(
-            prepare_plan(&store, 7, Some(&remote), opts.pets).unwrap(),
+            prepare_plan(&store, &candidate(7, "a.jpg"), Some(&remote), &opts).unwrap(),
             None
         );
         assert_eq!(
@@ -1061,14 +2193,18 @@ mod tests {
             client: "io.ente.cli/test",
             pets: true,
             converter: None,
+            faces: None,
         };
-        let plan_pets = plan_file(&store, 7, Some(&remote), opts_pets.pets).unwrap();
+        let plan_pets =
+            plan_file(&store, &candidate(7, "a.jpg"), Some(&remote), &opts_pets).unwrap();
         assert_eq!(
             plan_pets,
             FilePlan {
                 run_faces: false,
                 run_clip: false,
                 run_pets: true,
+                upgrade_faces: false,
+                tiled_faces: false,
             }
         );
         let ctx = CommitContext {
@@ -1150,14 +2286,17 @@ mod tests {
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: None,
+            faces: None,
         };
-        let plan = plan_file(&store, 9, Some(&remote), false).unwrap();
+        let plan = plan_file(&store, &candidate(9, "a.jpg"), Some(&remote), &opts).unwrap();
         assert_eq!(
             plan,
             FilePlan {
                 run_faces: false,
                 run_clip: true,
                 run_pets: false,
+                upgrade_faces: false,
+                tiled_faces: false,
             }
         );
 
@@ -1254,14 +2393,17 @@ mod tests {
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: None,
+            faces: None,
         };
-        let plan = plan_file(&store, 15, Some(&remote), false).unwrap();
+        let plan = plan_file(&store, &candidate(15, "a.jpg"), Some(&remote), &opts).unwrap();
         assert_eq!(
             plan,
             FilePlan {
                 run_faces: true,
                 run_clip: true,
                 run_pets: false,
+                upgrade_faces: false,
+                tiled_faces: false,
             }
         );
 
@@ -1349,12 +2491,15 @@ mod tests {
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: Some(converter),
+            faces: None,
         };
         let file = candidate(10, "shot.CR2");
         let plan = FilePlan {
             run_faces: true,
             run_clip: true,
             run_pets: false,
+            upgrade_faces: false,
+            tiled_faces: false,
         };
         let attempts = Arc::new(AtomicUsize::new(0));
         let ctx = CommitContext {
@@ -1407,6 +2552,7 @@ mod tests {
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: Some(missing),
+            faces: None,
         };
         let ctx_missing = CommitContext {
             session: &session,
@@ -1442,6 +2588,7 @@ mod tests {
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: Some(jpg_converter),
+            faces: None,
         };
         let jpg = candidate(11, "broken.jpg");
         let ctx_jpg = CommitContext {
@@ -1489,6 +2636,7 @@ mod tests {
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: None,
+            faces: None,
         };
         let ctx = CommitContext {
             session: &session,
@@ -1499,6 +2647,8 @@ mod tests {
                 run_faces: true,
                 run_clip: true,
                 run_pets: false,
+                upgrade_faces: false,
+                tiled_faces: false,
             },
             options: &opts,
             retry_profile: None,
@@ -1632,7 +2782,13 @@ mod tests {
             updated_at: Some(900),
         };
         assert_eq!(
-            prepare_plan(&store, 20, Some(&remote_20), false).unwrap(),
+            prepare_plan(
+                &store,
+                &candidate(20, "a.jpg"),
+                Some(&remote_20),
+                &plain_options()
+            )
+            .unwrap(),
             None
         );
         let faces_20 = store
@@ -1678,14 +2834,23 @@ mod tests {
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: None,
+            faces: None,
         };
-        let plan_21 = plan_file(&store, 21, Some(&remote_21), false).unwrap();
+        let plan_21 = plan_file(
+            &store,
+            &candidate(21, "a.jpg"),
+            Some(&remote_21),
+            &plain_options(),
+        )
+        .unwrap();
         assert_eq!(
             plan_21,
             FilePlan {
                 run_faces: false,
                 run_clip: true,
                 run_pets: false,
+                upgrade_faces: false,
+                tiled_faces: false,
             }
         );
         let new_clip_21 = [0.75, 0.25].repeat(CLIP_EMBEDDING_DIMENSIONS / 2);
@@ -1769,13 +2934,21 @@ mod tests {
             .create_async()
             .await;
         let file_22 = candidate(22, "partial_clip.jpg");
-        let plan_22 = plan_file(&store, 22, Some(&remote_22), false).unwrap();
+        let plan_22 = plan_file(
+            &store,
+            &candidate(22, "a.jpg"),
+            Some(&remote_22),
+            &plain_options(),
+        )
+        .unwrap();
         assert_eq!(
             plan_22,
             FilePlan {
                 run_faces: true,
                 run_clip: false,
                 run_pets: false,
+                upgrade_faces: false,
+                tiled_faces: false,
             }
         );
         let ctx_22 = CommitContext {

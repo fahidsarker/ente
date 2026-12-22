@@ -314,6 +314,11 @@ pub struct MlIndexView {
     pub clustered_faces: usize,
     pub people_updated: usize,
     pub people_conflicts: usize,
+    /// Files another device indexed that got faces added (`--override`).
+    pub files_upgraded: usize,
+    pub faces_added: usize,
+    /// Files `--override` left as they were.
+    pub not_upgraded: usize,
     pub accelerator: Option<&'static str>,
     /// Selected files dealt with so far, however they ended.
     #[serde(skip)]
@@ -328,8 +333,10 @@ pub struct MlIndexView {
 
 impl MlIndexView {
     /// Notes what ran the models for an indexed file.
-    pub fn used(&mut self, coreml: bool, webgpu: bool) {
-        let ran = if coreml {
+    pub fn used(&mut self, coreml: bool, webgpu: bool, cuda: bool) {
+        let ran = if cuda {
+            "cuda"
+        } else if coreml {
             "coreml"
         } else if webgpu {
             "webgpu"
@@ -1100,6 +1107,7 @@ pub fn ml_index_summary(out: &mut impl Write, view: &MlIndexView) -> Result<()> 
         let ran = match view.accelerator {
             Some("coreml") => " with CoreML",
             Some("webgpu") => " with WebGPU",
+            Some("cuda") => " with CUDA",
             _ => " on the CPU",
         };
         writeln!(
@@ -1110,6 +1118,21 @@ pub fn ml_index_summary(out: &mut impl Write, view: &MlIndexView) -> Result<()> 
         )?;
     } else if view.selected > 0 {
         writeln!(out, "Indexed no files.")?;
+    }
+    if view.files_upgraded > 0 {
+        writeln!(
+            out,
+            "Added {} to {} other devices indexed.",
+            count(view.faces_added, "face", "faces"),
+            files(view.files_upgraded)
+        )?;
+    }
+    if view.not_upgraded > 0 {
+        writeln!(
+            out,
+            "Left {} as they were: their face results are for another image size.",
+            files(view.not_upgraded)
+        )?;
     }
     writeln!(out, "Already indexed: {}.", files(view.already_indexed))?;
     if view.failed > 0 {

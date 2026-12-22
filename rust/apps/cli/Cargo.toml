@@ -47,6 +47,10 @@ url.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 zeroize.workspace = true
 
+# `ml index --cuda` runs the models with ONNX Runtime's CUDA build.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+ente-photos-ml = { workspace = true, features = ["cuda"] }
+
 [target.'cfg(windows)'.dependencies]
 rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 

@@ -95,15 +95,54 @@ impl YoloInput {
     }
 }
 
+/// A rectangle of an image, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Region {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
 pub(crate) fn preprocess_yolo(decoded: &DecodedImage, layout: TensorLayout) -> MlResult<YoloInput> {
+    preprocess_yolo_region(
+        decoded,
+        layout,
+        Region {
+            x: 0,
+            y: 0,
+            width: decoded.dimensions.width,
+            height: decoded.dimensions.height,
+        },
+    )
+}
+
+/// Letterboxes `region` of the image into the detector input, as
+/// [`preprocess_yolo`] does for the whole image. Detections are then relative
+/// to the region.
+pub(crate) fn preprocess_yolo_region(
+    decoded: &DecodedImage,
+    layout: TensorLayout,
+    region: Region,
+) -> MlResult<YoloInput> {
     if decoded.dimensions.width == 0 || decoded.dimensions.height == 0 {
         return Err(MlError::Image(
             "image dimensions cannot be zero".to_string(),
         ));
     }
+    if region.width == 0
+        || region.height == 0
+        || region.x.saturating_add(region.width) > decoded.dimensions.width
+        || region.y.saturating_add(region.height) > decoded.dimensions.height
+    {
+        return Err(MlError::Preprocess(format!(
+            "region {region:?} is outside the {}x{} image",
+            decoded.dimensions.width, decoded.dimensions.height
+        )));
+    }
 
-    let src_w = decoded.dimensions.width as f32;
-    let src_h = decoded.dimensions.height as f32;
+    let src_w = region.width as f32;
+    let src_h = region.height as f32;
     let scale = (YOLO_INPUT_SIZE as f32 / src_w).min(YOLO_INPUT_SIZE as f32 / src_h);
     let scaled_width = (src_w * scale).round().clamp(1.0, YOLO_INPUT_SIZE as f32) as u32;
     let scaled_height = (src_h * scale).round().clamp(1.0, YOLO_INPUT_SIZE as f32) as u32;
@@ -118,7 +157,16 @@ pub(crate) fn preprocess_yolo(decoded: &DecodedImage, layout: TensorLayout) -> M
 
     let mut resized_image = FirImage::new(scaled_width, scaled_height, PixelType::U8x3);
     let mut resizer = Resizer::new();
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Interpolation(FilterType::Bilinear));
+    let mut options =
+        ResizeOptions::new().resize_alg(ResizeAlg::Interpolation(FilterType::Bilinear));
+    if (region.width, region.height) != (decoded.dimensions.width, decoded.dimensions.height) {
+        options = options.crop(
+            f64::from(region.x),
+            f64::from(region.y),
+            f64::from(region.width),
+            f64::from(region.height),
+        );
+    }
     resizer
         .resize(&src_image, &mut resized_image, Some(&options))
         .map_err(|e| MlError::Image(format!("failed to resize YOLO image input: {e}")))?;

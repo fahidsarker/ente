@@ -226,6 +226,7 @@ pub fn analyze_image(req: AnalyzeImageRequest) -> AsyncTask<AnalyzeImageTask> {
             run_clip: req.run_clip,
             run_pets: req.run_pets,
             generate_face_crops: req.generate_face_crops,
+            face_detection: shared_indexing::FaceDetectionMode::Standard,
             model_paths: to_shared_model_paths(&req.model_paths),
         }),
     })

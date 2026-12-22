@@ -103,6 +103,76 @@ pub struct MlData {
     pub clip: Option<ClipEmbedding>,
 }
 
+/// Top-level `mldata` key recording what the CLI added to the apps' results.
+/// The apps ignore it and keep it when they rewrite `mldata`.
+pub const CLI_ENHANCE: &str = "cliEnhance";
+/// Version of the `cliEnhance.faces` marker.
+pub const FACES_MARKER_VERSION: i64 = 1;
+
+/// The markers in a file's `cliEnhance`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliEnhance {
+    /// Faces were looked for with the CLI's detection, adding to any faces
+    /// found before.
+    pub faces: Option<FacesMarker>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FacesMarker {
+    pub version: i64,
+    /// What found the faces, such as `tiled-v1`.
+    pub detector: String,
+}
+
+/// The width and height of the image the `face` part's faces were found in,
+/// when the part says.
+pub fn face_dimensions(json: &[u8]) -> Option<(i64, i64)> {
+    #[derive(Deserialize)]
+    struct Top {
+        face: Option<Part>,
+    }
+    #[derive(Deserialize)]
+    struct Part {
+        width: Option<Number>,
+        height: Option<Number>,
+    }
+    let part = serde_json::from_slice::<Top>(json).ok()?.face?;
+    let whole = |number: Number| {
+        number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|value| value.fract() == 0.0 && value.abs() < 1e15)
+                .map(|value| value as i64)
+        })
+    };
+    Some((whole(part.width?)?, whole(part.height?)?))
+}
+
+impl CliEnhance {
+    /// Reads `cliEnhance` from decrypted `mldata` JSON. A missing or
+    /// unreadable marker reads as absent; unknown sub-keys are ignored.
+    pub fn from_json(json: &[u8]) -> Self {
+        #[derive(Deserialize)]
+        struct Top {
+            #[serde(rename = "cliEnhance")]
+            cli_enhance: Option<Value>,
+        }
+        let Ok(Top {
+            cli_enhance: Some(markers),
+        }) = serde_json::from_slice::<Top>(json)
+        else {
+            return Self::default();
+        };
+        let faces = markers.get("faces").and_then(|faces| {
+            Some(FacesMarker {
+                version: faces.get("version")?.as_i64()?,
+                detector: faces.get("detector")?.as_str()?.to_owned(),
+            })
+        });
+        Self { faces }
+    }
+}
+
 pub async fn diff(session: &Session, since: i64) -> Result<Page> {
     #[derive(Deserialize)]
     struct Response {
@@ -432,6 +502,24 @@ impl MlData {
     }
 }
 
+/// Whether the `name` part of `json` has more values than [`MlData::from_json`]
+/// reads, so that every client would leave it out.
+pub(crate) fn part_has_too_many_values(json: &[u8], name: &str) -> bool {
+    let Ok(parts) = serde_json::from_slice::<HashMap<String, Box<RawValue>>>(json) else {
+        return false;
+    };
+    let Some(part) = parts.get(name) else {
+        return false;
+    };
+    let remaining = Cell::new(MAX_PART_VALUES);
+    BoundedValue {
+        remaining: &remaining,
+    }
+    .deserialize(&mut serde_json::Deserializer::from_str(part.get()))
+    .is_err()
+        && remaining.get() == 0
+}
+
 struct BoundedValue<'a> {
     remaining: &'a Cell<usize>,
 }
@@ -746,6 +834,54 @@ pub(crate) mod tests {
                 "landmarks": landmarks(points),
             },
         })
+    }
+
+    #[test]
+    fn face_dimensions_come_from_the_face_part() {
+        let read = |json: &str| face_dimensions(json.as_bytes());
+        assert_eq!(
+            read(r#"{"face":{"width":4032,"height":3024,"faces":[]}}"#),
+            Some((4032, 3024))
+        );
+        assert_eq!(
+            read(r#"{"face":{"width":4032.0,"height":3024}}"#),
+            Some((4032, 3024))
+        );
+        for json in [
+            r#"{"clip":{}}"#,
+            r#"{"face":null}"#,
+            r#"{"face":{"width":4032}}"#,
+            r#"{"face":{"width":40.5,"height":30}}"#,
+            r#"{"face":{"width":"4032","height":3024}}"#,
+        ] {
+            assert_eq!(read(json), None, "{json}");
+        }
+    }
+
+    #[test]
+    fn cli_enhance_markers_are_read_leniently() {
+        let read = |json: &str| CliEnhance::from_json(json.as_bytes());
+        assert_eq!(
+            read(
+                r#"{"face":{},"cliEnhance":{"faces":{"version":1,"detector":"tiled-v1","extra":1},"future":{}}}"#
+            ),
+            CliEnhance {
+                faces: Some(FacesMarker {
+                    version: 1,
+                    detector: "tiled-v1".into()
+                })
+            }
+        );
+        for json in [
+            r#"{"face":{}}"#,
+            r#"{"cliEnhance":null}"#,
+            r#"{"cliEnhance":[]}"#,
+            r#"{"cliEnhance":{"faces":{"version":"1","detector":"tiled-v1"}}}"#,
+            r#"{"cliEnhance":{"faces":{"version":1}}}"#,
+            "not json",
+        ] {
+            assert_eq!(read(json), CliEnhance::default(), "{json}");
+        }
     }
 
     fn face_data(version: i64, faces: Vec<Value>) -> Value {

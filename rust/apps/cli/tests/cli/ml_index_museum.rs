@@ -439,6 +439,18 @@ fn ml_index_cluster_updates_named_people_and_lists_unnamed_clusters() -> TestRes
 /// The decrypted `mldata` the server holds for `file_id`.
 #[cfg(feature = "ml-assets")]
 async fn remote_ml(origin: &str, owner: &AuthenticatedAccount, file_id: i64, key: &Key) -> Value {
+    remote_ml_at(origin, owner, file_id, key).await.0
+}
+
+/// The decrypted `mldata` the server holds for `file_id`, and when it was
+/// last written.
+#[cfg(feature = "ml-assets")]
+async fn remote_ml_at(
+    origin: &str,
+    owner: &AuthenticatedAccount,
+    file_id: i64,
+    key: &Key,
+) -> (Value, i64) {
     use std::io::Read;
 
     let response: Value = api(Method::POST, origin, owner, "/files/data/fetch")
@@ -460,7 +472,67 @@ async fn remote_ml(origin: &str, owner: &AuthenticatedAccount, file_id: i64, key
     flate2::read::GzDecoder::new(compressed.as_slice())
         .read_to_string(&mut json)
         .unwrap();
-    serde_json::from_str(&json).unwrap()
+    (
+        serde_json::from_str(&json).unwrap(),
+        sealed["updatedAt"].as_i64().unwrap(),
+    )
+}
+
+/// Saves `mldata` as the Ente Photos app writes it for a `width`×`height`
+/// photo: `faces`, or the "no face" entry when there are none.
+#[cfg(feature = "ml-assets")]
+async fn save_phone_ml(
+    origin: &str,
+    owner: &AuthenticatedAccount,
+    file_id: i64,
+    key: &Key,
+    (width, height): (u32, u32),
+    faces: &[(usize, [f64; 4])],
+) {
+    let mut faces: Vec<Value> = faces
+        .iter()
+        .map(|&(person, [x, y, w, h])| {
+            json!({
+                "faceID": face_id(file_id, person),
+                "embedding": vec![0.1; 192],
+                "score": 0.9,
+                "blur": 120.5,
+                "detection": {
+                    "box": {"x": x, "y": y, "width": w, "height": h},
+                    "landmarks": [
+                        {"x": x + 0.2 * w, "y": y + 0.3 * h},
+                        {"x": x + 0.8 * w, "y": y + 0.3 * h},
+                        {"x": x + 0.5 * w, "y": y + 0.55 * h},
+                        {"x": x + 0.3 * w, "y": y + 0.8 * h},
+                        {"x": x + 0.7 * w, "y": y + 0.8 * h},
+                    ],
+                },
+            })
+        })
+        .collect();
+    if faces.is_empty() {
+        faces.push(json!({
+            "faceID": format!("{file_id}_0_0_0_0"),
+            "embedding": [],
+            "detection": {"box": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0}, "landmarks": []},
+            "score": 0.0,
+            "blur": 0.0,
+        }));
+    }
+    let data = json!({
+        "face": {"version": 1, "client": "io.ente.photos/1.2.3", "flags": 1, "width": width, "height": height, "faces": faces},
+        "clip": {"version": 1, "client": "io.ente.photos/1.2.3", "embedding": vec![0.0442; 512]},
+    });
+    let mut body = encrypted_ml_data(key, &data);
+    body["fileID"] = json!(file_id);
+    body["type"] = json!("mldata");
+    api(Method::PUT, origin, owner, "/files/data")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 }
 
 /// Lets `home` use the models and runtime cached for the ente-ml tests.
@@ -745,6 +817,147 @@ fn ml_index_indexes_photos_with_the_models() -> TestResult {
                 .all(|line| line["petFaces"].is_array() && line["petBodies"].is_array()),
             "{lines:?}"
         );
+        Ok(())
+    })
+}
+
+#[cfg(all(feature = "ml-assets", unix))]
+#[test]
+fn ml_index_override_adds_faces_to_phone_results_and_keeps_theirs() -> TestResult {
+    Museum::run_async(|origin| async move {
+        let email = format!("ml-index-override-{}@example.org", Uuid::new_v4());
+        let owner = create_account(&origin, &email).await;
+        let home = TestHome::new();
+        link_assets(&home);
+        login(&home, "photos", &email, &["--host", &origin]);
+        success(home.run(&["photos", "ml", "enable"]));
+
+        let people = include_bytes!("../../../../../infra/ml/playground/data/people.jpeg");
+        let mut plain = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| {
+            image::Rgb([(x * 2) as u8, (y * 3) as u8, 90])
+        }))
+        .write_to(&mut plain, image::ImageFormat::Png)
+        .unwrap();
+        let (album, album_key) = create_album(&origin, &owner, "Trips", "album").await;
+        let mut files = Vec::new();
+        for (title, bytes) in [
+            ("group.jpeg", people.as_slice()),
+            ("no faces yet.jpeg", people.as_slice()),
+            ("plain.png", plain.get_ref().as_slice()),
+        ] {
+            let metadata =
+                json!({"title": title, "fileType": 0, "creationTime": 1_700_000_000_000_000i64});
+            files.push(upload_fixture(&origin, &owner, album, &album_key, bytes, metadata).await);
+        }
+        let (group, group_key) = &files[0];
+        let (placeholder, placeholder_key) = &files[1];
+        let (plain_photo, plain_key) = &files[2];
+        // Two small faces in the corners, away from the faces in the photo.
+        save_phone_ml(
+            &origin,
+            &owner,
+            *group,
+            group_key,
+            (275, 183),
+            &[(1, [0.0, 0.9, 0.05, 0.08]), (2, [0.94, 0.9, 0.05, 0.08])],
+        )
+        .await;
+        save_phone_ml(
+            &origin,
+            &owner,
+            *placeholder,
+            placeholder_key,
+            (275, 183),
+            &[],
+        )
+        .await;
+        save_phone_ml(&origin, &owner, *plain_photo, plain_key, (96, 64), &[]).await;
+        let people_key = create_people_key(&origin, &owner).await;
+        save_person(
+            &origin,
+            &owner,
+            &people_key,
+            None,
+            &json!({"name": "Ada", "assigned": [{"id": "cluster_ada", "faces": [face_id(*group, 1)]}]}),
+        )
+        .await;
+        let before = [
+            remote_ml_at(&origin, &owner, *group, group_key).await,
+            remote_ml_at(&origin, &owner, *placeholder, placeholder_key).await,
+            remote_ml_at(&origin, &owner, *plain_photo, plain_key).await,
+        ];
+
+        // Without --override, files another device indexed stay as they are.
+        let summary = home.json(&["photos", "ml", "index", "--cpu"]);
+        assert_eq!(summary["selected"], 0, "{summary}");
+        assert_eq!(summary["filesUpgraded"], 0, "{summary}");
+        for ((file, key), (data, updated_at)) in files.iter().zip(&before) {
+            assert_eq!(
+                &remote_ml_at(&origin, &owner, *file, key).await,
+                &(data.clone(), *updated_at)
+            );
+        }
+
+        let summary = home.json(&["photos", "ml", "index", "--cpu", "--override"]);
+        assert_eq!(summary["selected"], 3, "{summary}");
+        assert_eq!(summary["filesUpgraded"], 3, "{summary}");
+        assert_eq!(summary["indexed"], 0, "{summary}");
+        assert_eq!(summary["complete"], true, "{summary}");
+        assert_eq!(summary["accelerator"], "cpu", "{summary}");
+        let added = summary["facesAdded"].as_u64().unwrap();
+        assert!(added >= 2, "{summary}");
+        let marker = json!({"faces": {"version": 1, "detector": "tiled-v1"}});
+
+        let data = remote_ml(&origin, &owner, *group, group_key).await;
+        let phone = &before[0].0;
+        let faces = data["face"]["faces"].as_array().unwrap();
+        assert_eq!(faces[..2], phone["face"]["faces"].as_array().unwrap()[..]);
+        assert!(faces.len() > 2, "{data}");
+        for key in ["client", "flags", "width", "height", "version"] {
+            assert_eq!(data["face"][key], phone["face"][key], "{key}");
+        }
+        assert_eq!(data["clip"], phone["clip"]);
+        assert_eq!(data["cliEnhance"], marker);
+
+        // The "no face" entry goes when faces are found, and stays when not.
+        let data = remote_ml(&origin, &owner, *placeholder, placeholder_key).await;
+        let faces = data["face"]["faces"].as_array().unwrap();
+        assert!(!faces.is_empty(), "{data}");
+        assert!(
+            faces
+                .iter()
+                .all(|face| !face["embedding"].as_array().unwrap().is_empty()),
+            "{data}"
+        );
+        assert_eq!(data["cliEnhance"], marker);
+        let data = remote_ml(&origin, &owner, *plain_photo, plain_key).await;
+        assert_eq!(data["face"], before[2].0["face"]);
+        assert_eq!(data["cliEnhance"], marker);
+
+        // Ada keeps her face, and the added faces are on this device.
+        let people = home.json(&["photos", "people", "list"]);
+        assert_eq!(people[0]["name"], "Ada", "{people}");
+        assert_eq!(people[0]["fileCount"], 1, "{people}");
+        let counts = status(&home, &[]);
+        assert_eq!(
+            counts["faces"].as_u64().unwrap(),
+            2 + added,
+            "the phone's two faces and the added ones: {counts}"
+        );
+
+        // The marker matches, so nothing is written again.
+        let after = [
+            remote_ml_at(&origin, &owner, *group, group_key).await,
+            remote_ml_at(&origin, &owner, *placeholder, placeholder_key).await,
+            remote_ml_at(&origin, &owner, *plain_photo, plain_key).await,
+        ];
+        let summary = home.json(&["photos", "ml", "index", "--cpu", "--override"]);
+        assert_eq!(summary["filesUpgraded"], 0, "{summary}");
+        assert_eq!(summary["alreadyIndexed"], 3, "{summary}");
+        for ((file, key), written) in files.iter().zip(&after) {
+            assert_eq!(&remote_ml_at(&origin, &owner, *file, key).await, written);
+        }
         Ok(())
     })
 }

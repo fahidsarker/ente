@@ -258,6 +258,7 @@ impl MlIndexingTestContext {
                     run_clip: true,
                     run_pets: false,
                     generate_face_crops: true,
+                    face_detection: ente_ml::indexing::FaceDetectionMode::Standard,
                     model_paths: runtime.model_paths().clone(),
                 };
                 Ok((file_id, req))
@@ -380,6 +381,7 @@ impl MlIndexingTestContext {
             run_clip: false,
             run_pets: false,
             generate_face_crops: false,
+            face_detection: ente_ml::indexing::FaceDetectionMode::Standard,
             model_paths,
         })
         .expect_err("invalid ONNX protobuf should fail");

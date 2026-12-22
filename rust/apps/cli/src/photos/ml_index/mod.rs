@@ -15,10 +15,13 @@ use chrono::Utc;
 use ente_core::{Session, http::Http};
 use ente_photos::{ml_consent, ml_data};
 use ente_photos_ml::{
-    AssetDownloadProgress, CancellationToken, Runtime, Selection,
+    AssetDownloadProgress, CancellationToken, Config, Execution, FaceDetector, Runtime, Selection,
     batch::{self, BatchRemoteData},
     convert::JpegConverter,
-    index::{self, FatalError, IndexOptions, NetworkError, Outcome, PermanentFailure},
+    index::{
+        self, FaceOptions, FatalError, IndexOptions, NetworkError, Outcome, PermanentFailure,
+        Skipped,
+    },
     runtime,
     select::{self, IndexableFile},
     source::{self, Source, SourceError},
@@ -52,6 +55,8 @@ const NETWORK_STREAK: usize = 10;
 const CLIENT: &str = concat!("io.ente.cli/", env!("CARGO_PKG_VERSION"));
 const STATIC_BUILD: &str = "this build of ente can't load the machine learning runtime (static Linux builds can't); build ente from source, or use a build linked against glibc";
 const HARDENED_BUILD: &str = "this build of ente can't load the machine learning runtime (macOS blocks it in released builds); build ente from source";
+const CUDA_UNSUPPORTED: &str = "--cuda needs Linux on x64 with an NVIDIA GPU";
+const CUDA_START: &str = "check that the NVIDIA driver, CUDA 12 (cudart, cuBLAS, cuRAND, NVRTC) and cuDNN 9 libraries are installed and on the library path, or run without --cuda";
 const CONSENT_OFF: &str = "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to index your photos, or run `ente photos ml enable`";
 
 /// Why a run stopped before every file was tried.
@@ -136,21 +141,46 @@ pub async fn run(
         "ml index requires network access; remove --offline"
     );
     ensure_runtime_loads()?;
+    if args.cuda {
+        runtime::ensure_execution_supported(Execution::Cuda).map_err(|error| match error {
+            runtime::Error::CudaUnsupported { os, arch } => {
+                anyhow!("{CUDA_UNSUPPORTED}, not {os}-{arch}")
+            }
+            error => error.into(),
+        })?;
+    }
+    let detector = match &args.face_detector {
+        Some(path) => FaceDetector::custom(path)
+            .with_context(|| format!("cannot read the face detector {}", path.display()))?,
+        None => FaceDetector::bundled(),
+    };
     // Before logging in, so that the log also records failures there.
     let log = args.log.as_deref().map(LogFile::open).transpose()?;
     let report = Report::new(log);
     let _sink = logging::add_sink(report.clone());
     report.log(&format!(
-        "Starting ente photos ml index, CLI {}.{}{}{}",
+        "Starting ente photos ml index, CLI {}.{}{}{}{}",
         env!("CARGO_PKG_VERSION"),
         album.map_or_else(String::new, |album| format!(
             " Album: {}.",
             escape_controls(album)
         )),
         if args.cpu { " CPU only." } else { "" },
+        if args.cuda { " CUDA." } else { "" },
         if args.pets { " With pets." } else { "" },
     ));
-    let result = index(args, album, selected, options, &report).await;
+    if args.face_detector.is_some() || args.override_faces {
+        report.log(&format!(
+            "Face detector: {}.{}",
+            detector.id(),
+            if args.override_faces {
+                " Adding faces to files other devices indexed."
+            } else {
+                ""
+            }
+        ));
+    }
+    let result = index(args, &detector, album, selected, options, &report).await;
     match &result {
         Ok(()) => report.log("Finished."),
         Err(error) => report.log(&format!("Error: {error:#}")),
@@ -166,6 +196,7 @@ pub(super) struct Library {
 
 async fn index(
     args: &MlIndexArgs,
+    detector: &FaceDetector,
     album: Option<&str>,
     selected: Option<&str>,
     options: &Options,
@@ -212,16 +243,22 @@ async fn index(
     let eligible = select::eligible_owned(library.files, session.user_id);
     let mut view = MlIndexView::default();
     view.files = eligible.len();
-    view.already_indexed = eligible.iter().filter(|f| covered.contains(&f.id)).count();
     view.skipped_failed = eligible
         .iter()
         .filter(|f| failed.contains(&f.id) && !covered.contains(&f.id))
         .count();
-    let selected = select::select_files(eligible, session.user_id, &covered, &failed);
+    let selected = if args.override_faces {
+        // Indexed files are looked at too, and counted as they settle.
+        select::select_files(eligible, session.user_id, &HashSet::new(), &failed)
+    } else {
+        view.already_indexed = eligible.iter().filter(|f| covered.contains(&f.id)).count();
+        select::select_files(eligible, session.user_id, &covered, &failed)
+    };
     view.selected = selected.len();
 
     let progress = Arc::new(Progress::new());
     report.show(progress.clone());
+    let user_id = session.user_id;
     let indexer = Indexer {
         session: Arc::new(session),
         http: Arc::new(source::download_http()?),
@@ -229,6 +266,8 @@ async fn index(
         report: report.clone(),
         progress: progress.clone(),
         args,
+        detector,
+        user_id,
     };
     let (send_interrupt, interrupt) = watch::channel(false);
     let signals = indexer.handle_signals(send_interrupt);
@@ -351,6 +390,8 @@ struct Indexer<'a> {
     report: Arc<Report>,
     progress: Arc<Progress>,
     args: &'a MlIndexArgs,
+    detector: &'a FaceDetector,
+    user_id: i64,
 }
 
 type Fetched = (IndexableFile, Result<Source, SourceError>);
@@ -391,6 +432,11 @@ impl Indexer<'_> {
             client: CLIENT,
             pets: self.args.pets,
             converter: Some(self.tools.clone() as Arc<dyn JpegConverter>),
+            faces: Some(FaceOptions {
+                detector_id: self.detector.id(),
+                override_existing: self.args.override_faces,
+                user_id: self.user_id,
+            }),
         };
         self.progress.indexing(total, 0);
         while !files.is_empty() {
@@ -430,7 +476,7 @@ impl Indexer<'_> {
                         break;
                     }
                     let Some(file) = batch.pop_front() else { break };
-                    let Some(outcome) = self.plan(cache, &remote, &file) else {
+                    let Some(outcome) = self.plan(cache, &remote, &file, &options) else {
                         if runtime.is_none() {
                             match self.prepare(&interrupt).await? {
                                 Ok(prepared) => runtime = Some(prepared),
@@ -499,12 +545,13 @@ impl Indexer<'_> {
         cache: &ml::Cache,
         remote: &BatchRemoteData,
         file: &IndexableFile,
+        options: &IndexOptions<'_>,
     ) -> Option<Outcome> {
         if remote.unavailable.contains(&file.id) {
             return Some(Outcome::Retry(NetworkError::RemoteDataUnavailable));
         }
         let existing = remote.found.get(&file.id);
-        let plan = match index::plan_file(cache.store(), file.id, existing, self.args.pets) {
+        let plan = match index::plan_file(cache.store(), file, existing, options) {
             Ok(plan) => plan,
             Err(error) => return Some(Outcome::Fatal(FatalError::Store(error))),
         };
@@ -546,10 +593,20 @@ impl Indexer<'_> {
             cancel.cancel();
         });
         let progress = self.progress.clone();
-        let prepared = runtime::prepare_cancellable(
+        let config = Config {
+            execution: if self.args.cuda {
+                Execution::Cuda
+            } else if self.args.cpu {
+                Execution::Cpu
+            } else {
+                Execution::Gpu
+            },
+            face_detector: self.detector.clone(),
+        };
+        let prepared = runtime::prepare_with(
             &root,
             Selection::indexing(self.args.pets),
-            !self.args.cpu,
+            &config,
             cancellation.clone(),
             move |step: AssetDownloadProgress| {
                 progress.models(step.batch_downloaded_bytes, step.batch_total_bytes);
@@ -560,6 +617,12 @@ impl Indexer<'_> {
         match prepared {
             Ok(prepared) => Ok(Ok(prepared)),
             Err(_) if cancellation.is_cancelled() => Ok(Err(Stop::Interrupted)),
+            Err(error @ runtime::Error::CudaStart(_)) => {
+                Err(anyhow::Error::from(error).context(CUDA_START))
+            }
+            Err(error @ runtime::Error::FaceDetectorFormat { .. }) => {
+                Err(anyhow::Error::from(error).context("cannot use the face detector"))
+            }
             Err(error) => {
                 Err(anyhow::Error::from(error)
                     .context("cannot prepare the machine learning models"))
@@ -582,15 +645,38 @@ impl Indexer<'_> {
         let name = escape_controls(&file.name);
         let id = file.id;
         let stop = match outcome {
+            Outcome::Indexed(stats) if stats.upgraded => {
+                view.files_upgraded += 1;
+                view.faces_added += stats.face_count;
+                view.pets_indexed += usize::from(self.args.pets);
+                view.used(stats.used_coreml, stats.used_webgpu, stats.used_cuda);
+                self.report.log(&format!(
+                    "Added {} to file {id} ({name}).",
+                    output::count(stats.face_count, "face", "faces")
+                ));
+                None
+            }
             Outcome::Indexed(stats) => {
                 view.indexed += 1;
                 view.faces += stats.face_count;
                 view.pets_indexed += usize::from(self.args.pets);
-                view.used(stats.used_coreml, stats.used_webgpu);
+                view.used(stats.used_coreml, stats.used_webgpu, stats.used_cuda);
                 self.report.log(&format!(
                     "Indexed file {id} ({name}): {}.",
                     output::count(stats.face_count, "face", "faces")
                 ));
+                None
+            }
+            Outcome::Skipped(skipped) => {
+                view.not_upgraded += 1;
+                let reason = match skipped {
+                    Skipped::FaceDimensionsDiffer { .. } => {
+                        "its face results are for another image size"
+                    }
+                };
+                self.report
+                    .both(&format!("file {id} ({name}): no faces added, {reason}"));
+                self.report.log(&format!("Details: {skipped}"));
                 None
             }
             Outcome::AlreadyIndexed => {
@@ -654,6 +740,7 @@ fn reason(failure: &PermanentFailure) -> String {
             format!("the server refused the results (HTTP {status})")
         }
         PermanentFailure::InvalidResult(_) => "the machine learning result is invalid".into(),
+        PermanentFailure::ResultTooLarge(_) => "the machine learning result is too large".into(),
     }
 }
 

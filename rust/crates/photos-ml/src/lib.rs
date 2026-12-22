@@ -14,8 +14,8 @@ pub mod source;
 
 pub use ente_assets::{AssetDownloadProgress, download::CancellationToken};
 pub use runtime::{
-    ArchiveFormat, ClipTextRuntime, Error, ORT_ARCHIVES, ORT_VERSION, OrtArchive, Result, Runtime,
-    Selection,
+    ArchiveFormat, ClipTextRuntime, Config, Error, Execution, FaceDetector, ORT_ARCHIVES,
+    ORT_VERSION, OrtArchive, Result, Runtime, Selection,
 };
 
 #[cfg(test)]

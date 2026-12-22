@@ -13,7 +13,9 @@ use crate::{
     diagnostics::{AnalysisContext, AnalysisOperation, AnalysisStage, log_public_ml_error},
     error::{MlError, MlResult},
     face::{
-        run_face_alignment, run_face_alignment_in_parallel, run_face_detection, run_face_embedding,
+        FaceDetectorFormatError, check_face_detector_signature, run_face_alignment,
+        run_face_alignment_in_parallel, run_face_detection, run_face_embedding,
+        run_tiled_face_detection,
         thumbnail::{FaceBox, generate_face_thumbnails},
     },
     inference::{self, EngineKind},
@@ -41,6 +43,17 @@ pub enum ImageSource {
     Bytes(Vec<u8>),
 }
 
+/// How faces are looked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FaceDetectionMode {
+    /// One pass over the whole image, as every Ente app does.
+    #[default]
+    Standard,
+    /// The whole-image pass plus overlapping tiles of large images, which
+    /// finds smaller faces at the cost of a detector pass per tile.
+    Tiled,
+}
+
 #[derive(Clone, Debug)]
 pub struct AnalyzeImageRequest {
     pub file_id: i64,
@@ -49,6 +62,7 @@ pub struct AnalyzeImageRequest {
     pub run_clip: bool,
     pub run_pets: bool,
     pub generate_face_crops: bool,
+    pub face_detection: FaceDetectionMode,
     pub model_paths: ModelPaths,
 }
 
@@ -64,6 +78,7 @@ pub struct AnalyzeImageResult {
     pub used_coreml: bool,
     pub used_webgpu: bool,
     pub used_litert: bool,
+    pub used_cuda: bool,
 }
 
 struct PreparedImage {
@@ -94,6 +109,34 @@ pub fn set_ml_execution_config(enable_webgpu: bool) {
 // Call before creating sessions; existing sessions keep their configuration.
 pub fn set_coreml_enabled(enabled: bool) {
     inference::set_coreml_enabled(enabled);
+}
+
+/// Whether this build can run models with CUDA (Linux builds with the `cuda`
+/// feature).
+pub const fn cuda_supported() -> bool {
+    inference::cuda_supported()
+}
+
+// Call before creating sessions; existing sessions keep their configuration.
+// With CUDA on, the face and CLIP models run with CUDA only, and fail instead
+// of falling back when it can't start.
+pub fn set_cuda_enabled(enabled: bool) {
+    inference::set_cuda_enabled(enabled);
+}
+
+/// Starts CUDA with the model at `model_path`, returning ONNX Runtime's error
+/// when it can't, such as when CUDA or cuDNN libraries are missing. Needs ONNX
+/// Runtime loaded from a build with the CUDA provider.
+pub fn start_cuda(model_path: &str) -> MlResult<()> {
+    inference::start_cuda(model_path)
+}
+
+/// Checks that the ONNX model at `model_path` has the face detector format
+/// that face detection reads. Needs ONNX Runtime loaded.
+pub fn check_face_detector(model_path: &str) -> Result<(), FaceDetectorFormatError> {
+    let signature = inference::model_signature(model_path)
+        .map_err(|error| FaceDetectorFormatError::Load(error.to_string()))?;
+    check_face_detector_signature(&signature)
 }
 
 pub fn set_kleidiai_enabled(enabled: bool) {
@@ -256,6 +299,7 @@ fn analyze_prepared_image(
         run_faces,
         run_pets,
         generate_face_crops,
+        face_detection,
         model_paths,
         ..
     } = req;
@@ -276,12 +320,19 @@ fn analyze_prepared_image(
             .into_iter()
             .all(|model| EngineKind::for_model_path(model_paths.get(model)) == EngineKind::LiteRt);
 
+    let detect_faces = |runtime: &MlRuntimeView<'_>, input: &YoloInput| match face_detection {
+        FaceDetectionMode::Standard => run_face_detection(runtime, input),
+        FaceDetectionMode::Tiled => {
+            run_tiled_face_detection(runtime, &decoded, &original_dimensions, input)
+        }
+    };
+
     operation.set_stage(AnalysisStage::RuntimeSetup);
     let result = runtime::with_runtime(&model_paths, |runtime| {
         let (faces, clip) = if overlap_models {
             operation.set_stage(AnalysisStage::FaceDetection);
             let detections = match &face_detector_input {
-                Some(input) => run_face_detection(runtime, input)?,
+                Some(input) => detect_faces(runtime, input)?,
                 None => Vec::new(),
             };
             operation.set_stage(AnalysisStage::FaceAndClipEmbedding);
@@ -298,7 +349,7 @@ fn analyze_prepared_image(
             let faces = match &face_detector_input {
                 Some(detector_input) if run_faces => {
                     operation.set_stage(AnalysisStage::FaceDetection);
-                    let detections = run_face_detection(runtime, detector_input)?;
+                    let detections = detect_faces(runtime, detector_input)?;
                     if detections.is_empty() {
                         Some(Vec::new())
                     } else {
@@ -393,7 +444,7 @@ fn analyze_prepared_image(
         let provider_usage = runtime.provider_usage();
         Ok(AnalyzeImageResult {
             file_id,
-            decoded_image_size: original_dimensions,
+            decoded_image_size: original_dimensions.clone(),
             faces,
             face_crops,
             clip,
@@ -402,6 +453,7 @@ fn analyze_prepared_image(
             used_coreml: provider_usage.coreml,
             used_webgpu: provider_usage.webgpu,
             used_litert: provider_usage.litert,
+            used_cuda: provider_usage.cuda,
         })
     });
     (result, decoded.rgb)
@@ -487,6 +539,7 @@ mod tests {
             run_clip,
             run_pets,
             generate_face_crops: false,
+            face_detection: FaceDetectionMode::Standard,
             model_paths: ModelPaths::default(),
         }
     }
@@ -623,6 +676,7 @@ mod tests {
             run_clip: false,
             run_pets: false,
             generate_face_crops: false,
+            face_detection: FaceDetectionMode::Standard,
             model_paths: ModelPaths::default(),
         };
 
@@ -674,6 +728,7 @@ mod tests {
             run_clip: false,
             run_pets: false,
             generate_face_crops: false,
+            face_detection: FaceDetectionMode::Standard,
             model_paths: ModelPaths::default(),
         };
 

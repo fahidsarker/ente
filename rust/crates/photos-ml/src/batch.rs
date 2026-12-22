@@ -84,7 +84,7 @@ pub fn decode_fetched(files: &[IndexableFile], fetched: Fetched) -> BatchRemoteD
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write;
 
     use ente_core::b64;
@@ -112,7 +112,12 @@ mod tests {
         }
     }
 
-    fn seal_payload(file_id: i64, key: &Key, payload: &[u8], updated_at: i64) -> serde_json::Value {
+    pub(crate) fn seal_payload(
+        file_id: i64,
+        key: &Key,
+        payload: &[u8],
+        updated_at: i64,
+    ) -> serde_json::Value {
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         gz.write_all(payload).unwrap();
         let encrypted = blob::encrypt(&gz.finish().unwrap(), key).unwrap();

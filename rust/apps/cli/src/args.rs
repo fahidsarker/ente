@@ -1316,8 +1316,16 @@ Files others share with you are not indexed. Videos are indexed from their thumb
 Requires machine learning to be on for your account (`ente photos ml enable`).
 The first run downloads the machine learning models and runtime, a few hundred MB, shared by every account on this computer.
 Runs the models on the GPU when it can (CoreML on macOS, WebGPU elsewhere); --cpu runs them on the CPU only.
+--cuda runs them on an NVIDIA GPU with CUDA instead (Linux x64 only): the first run downloads ONNX Runtime's CUDA build
+(about 450 MB), which needs the NVIDIA driver, CUDA 12 and cuDNN 9; if CUDA can't start, the run stops instead of using the CPU.
 Released builds for macOS and Linux can't run it; build ente from source there.
 Up to 4 files are downloaded at a time, and one is analysed at a time. Files are indexed newest first.
+Faces are looked for in the whole photo and, for photos larger than 1280 pixels, in overlapping tiles, which finds smaller
+faces than the apps do. --face-detector uses your own ONNX face detector for this, which needs the bundled detector's
+input and output format (YOLOv5-face: input 1x3x640x640, rows of 16 values); the run stops if it doesn't.
+Files another device already indexed keep their results. --override also looks for faces in those you own, and adds
+the faces it finds to theirs: it never removes or changes a face already there, so named people keep their faces.
+A file is looked at again only when it was not yet done with this face detector, which is recorded in its results.
 Afterwards, groups similar faces and adds the new faces to the people you named in the Ente apps.
 Camera RAW, HEIC and similar files the decoder can't read are converted with sips on macOS, or vips if it is installed.
 A file that can't be indexed because of the file itself is listed as failed and skipped by later runs, until --retry-failed.
@@ -1327,14 +1335,17 @@ Ctrl-C stops once the files in progress are done; the next run continues where i
 Other commands for this account wait until it finishes; a second ml index for it is refused.
 To keep a Mac awake overnight, run it as `caffeinate -i ente photos ml index`.
 Progress goes to stderr. With --json, returns a summary object: complete (boolean); stopped (string or null);
-files, selected, indexed, alreadyIndexed, failed, retryLater, conflicts, faces, petsIndexed, clusteredFaces, peopleUpdated (integers);
-failedByReason (object of counts); accelerator (coreml, webgpu, cpu or null).
+files, selected, indexed, alreadyIndexed, failed, retryLater, conflicts, faces, petsIndexed, clusteredFaces, peopleUpdated,
+filesUpgraded (files that got faces with --override), facesAdded (faces they got), notUpgraded (files --override had to leave
+as they were, because their face results are for another image size) (integers);
+failedByReason (object of counts); accelerator (coreml, webgpu, cuda, cpu or null).
 Exits 1 when the run stops early (Ctrl-C, network, an error) or a named person could not be updated; failed files don't change it.
 
 Examples:
   ente photos ml index
   ente photos ml index --album Holidays --log ml-index.log
-  ente photos ml index --retry-failed --cpu";
+  ente photos ml index --retry-failed --cpu
+  ente photos ml index --cuda --override";
 
 const ML_STATUS_HELP: &str = "Refreshes Photos data first; --offline reads previously synced data.
 Counts the machine learning results saved for your own photos, videos and Live Photos, including hidden ones; files others share with you are not counted.
@@ -1428,6 +1439,23 @@ pub struct MlIndexArgs {
         help = "Run the models on the CPU only, without CoreML or WebGPU"
     )]
     pub cpu: bool,
+    #[arg(
+        long,
+        conflicts_with = "cpu",
+        help = "Run the models on an NVIDIA GPU with CUDA (Linux x64)"
+    )]
+    pub cuda: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Find faces with this ONNX model instead of the bundled face detector"
+    )]
+    pub face_detector: Option<PathBuf>,
+    #[arg(
+        long = "override",
+        help = "Also add faces to your files other devices indexed, keeping their faces"
+    )]
+    pub override_faces: bool,
     #[arg(long, help = "Also find pets; pet results stay on this computer")]
     pub pets: bool,
     #[arg(long, help = "Try again the files that failed in earlier runs")]

@@ -231,6 +231,7 @@ pub async fn analyze_image_rust(req: AnalyzeImageRequest) -> Result<MlAnalysis, 
         run_clip: req.run_clip,
         run_pets: req.run_pets,
         generate_face_crops: false,
+        face_detection: indexing::FaceDetectionMode::Standard,
         model_paths,
     };
 

@@ -20,6 +20,7 @@ pub(crate) struct ProviderUsage {
     pub(crate) coreml: bool,
     pub(crate) webgpu: bool,
     pub(crate) litert: bool,
+    pub(crate) cuda: bool,
 }
 
 impl ProviderUsage {
@@ -28,6 +29,7 @@ impl ProviderUsage {
             coreml: self.coreml || other.coreml,
             webgpu: self.webgpu || other.webgpu,
             litert: self.litert || other.litert,
+            cuda: self.cuda || other.cuda,
         }
     }
 }

@@ -50,16 +50,33 @@ pub enum ArchiveFormat {
     Zip,
 }
 
+/// Which files of a tar.gz archive are extracted, and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveLayout {
+    /// Every regular file, at its path in the archive.
+    Flat,
+    /// Only the regular files directly in `dir`, without those named in
+    /// `skip`, extracted next to each other.
+    LibraryDir {
+        dir: &'static str,
+        skip: &'static [&'static str],
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrtArchive {
     pub os: &'static str,
     pub arch: &'static str,
     pub target_key: &'static str,
+    /// The release the archive belongs to, part of its asset key.
+    pub version: &'static str,
+    pub url_prefix: &'static str,
     pub archive_name: &'static str,
     pub size: u64,
     pub sha256: &'static str,
     pub library_name: &'static str,
     pub format: ArchiveFormat,
+    pub layout: ArchiveLayout,
 }
 
 /// Pinned ONNX Runtime archives per supported target.
@@ -71,63 +88,187 @@ pub const ORT_ARCHIVES: &[OrtArchive] = &[
         os: "macos",
         arch: "aarch64",
         target_key: "darwin-arm64",
+        version: ORT_VERSION,
+        url_prefix: ORT_RELEASE_URL_PREFIX,
         archive_name: "onnxruntime-coreml-macos-arm64-1.31.0-r1.tar.gz",
         size: 8_469_740,
         sha256: "287567756b9aa6aae1a8a0cb85f5deaf5bd30e9a14a33a8dd0def569e773542f",
         library_name: "libonnxruntime.1.31.0.dylib",
         format: ArchiveFormat::TarGz,
+        layout: ArchiveLayout::Flat,
     },
     OrtArchive {
         os: "macos",
         arch: "x86_64",
         target_key: "darwin-x64",
+        version: ORT_VERSION,
+        url_prefix: ORT_RELEASE_URL_PREFIX,
         archive_name: "onnxruntime-coreml-macos-x64-1.31.0-r1.tar.gz",
         size: 9_813_312,
         sha256: "26f8d498f103795b2a7eaf865827670cae7420f77ba138575b5aa291224a80ee",
         library_name: "libonnxruntime.1.31.0.dylib",
         format: ArchiveFormat::TarGz,
+        layout: ArchiveLayout::Flat,
     },
     OrtArchive {
         os: "linux",
         arch: "aarch64",
         target_key: "linux-arm64",
+        version: ORT_VERSION,
+        url_prefix: ORT_RELEASE_URL_PREFIX,
         archive_name: "onnxruntime-webgpu-linux-arm64-1.31.0-r1.tar.gz",
         size: 15_104_115,
         sha256: "98d35a7f3240ffe96af478bf0e0d05c7febeed53cf968d13ca5b0dc15eb15aaa",
         library_name: "libonnxruntime.so.1.31.0",
         format: ArchiveFormat::TarGz,
+        layout: ArchiveLayout::Flat,
     },
     OrtArchive {
         os: "linux",
         arch: "x86_64",
         target_key: "linux-x64",
+        version: ORT_VERSION,
+        url_prefix: ORT_RELEASE_URL_PREFIX,
         archive_name: "onnxruntime-webgpu-linux-x64-1.31.0-r1.tar.gz",
         size: 14_456_646,
         sha256: "7d634d98b5eaaca72ee27c306c82f1dd9f32b3139ae6bb8ddfeaec429afc21fd",
         library_name: "libonnxruntime.so.1.31.0",
         format: ArchiveFormat::TarGz,
+        layout: ArchiveLayout::Flat,
     },
     OrtArchive {
         os: "windows",
         arch: "aarch64",
         target_key: "win32-arm64",
+        version: ORT_VERSION,
+        url_prefix: ORT_RELEASE_URL_PREFIX,
         archive_name: "onnxruntime-webgpu-windows-arm64-1.31.0-r1.zip",
         size: 20_841_785,
         sha256: "024870ea204767cf712ea76a03af7d65e25b3fa3cf94b8c5714ae1d726ed34d3",
         library_name: "onnxruntime.dll",
         format: ArchiveFormat::Zip,
+        layout: ArchiveLayout::Flat,
     },
     OrtArchive {
         os: "windows",
         arch: "x86_64",
         target_key: "win32-x64",
+        version: ORT_VERSION,
+        url_prefix: ORT_RELEASE_URL_PREFIX,
         archive_name: "onnxruntime-webgpu-windows-x64-1.31.0-r1.zip",
         size: 20_116_433,
         sha256: "f582247d2bc903d57288bfc35b592187520bb9fa223b74953654003049c78d00",
         library_name: "onnxruntime.dll",
         format: ArchiveFormat::Zip,
+        layout: ArchiveLayout::Flat,
     },
 ];
+
+/// Microsoft's ONNX Runtime build with the CUDA 12 execution provider, which
+/// `ml index --cuda` loads instead of [`ORT_ARCHIVES`]. Its C API matches
+/// [`ORT_VERSION`]. The CUDA and cuDNN libraries it needs come from the system.
+pub const CUDA_ORT_ARCHIVE: OrtArchive = OrtArchive {
+    os: "linux",
+    arch: "x86_64",
+    target_key: "linux-x64-cuda12",
+    version: "1.31.0",
+    url_prefix: "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0",
+    archive_name: "onnxruntime-linux-x64-gpu_cuda12-1.31.0.tgz",
+    size: 450_228_883,
+    sha256: "62d3af5269af2143b5d37494337573f1ffb8885f3ad7477ae0cb1cc79c8dedfd",
+    library_name: "libonnxruntime.so.1.31.0",
+    format: ArchiveFormat::TarGz,
+    layout: ArchiveLayout::LibraryDir {
+        dir: "onnxruntime-linux-x64-gpu_cuda12-1.31.0/lib",
+        skip: &["libonnxruntime_providers_tensorrt.so"],
+    },
+};
+
+/// The face detector id recorded for the bundled detector with tiling.
+pub const TILED_DETECTOR_ID: &str = "tiled-v1";
+
+/// Where the models run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Execution {
+    Cpu,
+    /// The GPU when the platform's default build can use it (CoreML on
+    /// macOS, WebGPU elsewhere), else the CPU.
+    Gpu,
+    /// NVIDIA GPUs with [`CUDA_ORT_ARCHIVE`], without falling back.
+    Cuda,
+}
+
+/// The face detector `ml index` runs, and the id its results are marked
+/// with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaceDetector {
+    path: Option<PathBuf>,
+    id: String,
+}
+
+impl FaceDetector {
+    /// The bundled YOLOv5-face detector.
+    pub fn bundled() -> Self {
+        Self {
+            path: None,
+            id: TILED_DETECTOR_ID.to_owned(),
+        }
+    }
+
+    /// A local ONNX model with the bundled detector's format, identified by
+    /// the start of its SHA-256.
+    pub fn custom(path: &Path) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let mut file = File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; EXTRACT_BUFFER_SIZE];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        let digest = hasher.finalize();
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Self {
+            path: Some(path.to_owned()),
+            id: format!("custom:{}", &hex[..12]),
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+/// How [`prepare_with`] sets up the runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub execution: Execution,
+    pub face_detector: FaceDetector,
+}
+
+/// The ONNX Runtime build that runs `execution` on `os`-`arch`. Only CUDA
+/// changes it, and only Linux x64 has a CUDA build.
+pub fn ort_archive_for(
+    execution: Execution,
+    os: &'static str,
+    arch: &'static str,
+) -> Result<&'static OrtArchive> {
+    match execution {
+        Execution::Cuda if (os, arch) == (CUDA_ORT_ARCHIVE.os, CUDA_ORT_ARCHIVE.arch) => {
+            Ok(&CUDA_ORT_ARCHIVE)
+        }
+        Execution::Cuda => Err(Error::CudaUnsupported { os, arch }),
+        Execution::Cpu | Execution::Gpu => OrtArchive::for_target(os, arch),
+    }
+}
 
 impl OrtArchive {
     pub fn for_target(os: &'static str, arch: &'static str) -> Result<&'static Self> {
@@ -138,13 +279,13 @@ impl OrtArchive {
     }
 
     pub fn url(&self) -> String {
-        format!("{ORT_RELEASE_URL_PREFIX}/{}", self.archive_name)
+        format!("{}/{}", self.url_prefix, self.archive_name)
     }
 
     pub fn asset(&self) -> Result<Asset> {
         let key = vec![
             ORT_ASSET_NAMESPACE.to_string(),
-            ORT_VERSION.to_string(),
+            self.version.to_string(),
             self.target_key.to_string(),
         ];
         // The macOS and Linux ONNX Runtime tarballs include versioned library
@@ -191,6 +332,18 @@ pub enum Error {
     Download(#[from] DownloadError),
     #[error("failed to load ONNX Runtime: {0}")]
     LoadRuntime(String),
+    #[error("CUDA is only available on Linux x64, not {os}-{arch}")]
+    CudaUnsupported {
+        os: &'static str,
+        arch: &'static str,
+    },
+    #[error("CUDA could not start: {0}")]
+    CudaStart(String),
+    #[error("the face detector {} has the wrong format: {error}", .path.display())]
+    FaceDetectorFormat {
+        path: PathBuf,
+        error: ente_ml::face::FaceDetectorFormatError,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -219,7 +372,8 @@ impl Selection {
 pub struct Runtime {
     model_paths: ModelPaths,
     selection: Selection,
-    gpu: bool,
+    execution: Execution,
+    face_detector: FaceDetector,
     ort_library_path: PathBuf,
     _lease: RuntimeLease,
 }
@@ -234,7 +388,15 @@ impl Runtime {
     }
 
     pub fn gpu_enabled(&self) -> bool {
-        self.gpu
+        self.execution != Execution::Cpu
+    }
+
+    pub fn execution(&self) -> Execution {
+        self.execution
+    }
+
+    pub fn face_detector(&self) -> &FaceDetector {
+        &self.face_detector
     }
 
     pub fn ort_library_path(&self) -> &Path {
@@ -298,6 +460,17 @@ pub fn ensure_dynamic_loading_supported() -> Result<()> {
     Ok(())
 }
 
+/// Checks that this build can run `execution` here, before anything is
+/// downloaded, and returns the ONNX Runtime build it needs.
+pub fn ensure_execution_supported(execution: Execution) -> Result<&'static OrtArchive> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let spec = ort_archive_for(execution, os, arch)?;
+    if execution == Execution::Cuda && !indexing::cuda_supported() {
+        return Err(Error::CudaUnsupported { os, arch });
+    }
+    Ok(spec)
+}
+
 pub fn current_ort_archive() -> Result<&'static OrtArchive> {
     OrtArchive::for_target(std::env::consts::OS, std::env::consts::ARCH)
 }
@@ -351,9 +524,27 @@ pub async fn prepare_cancellable(
     cancellation: CancellationToken,
     on_progress: impl FnMut(AssetDownloadProgress) + Send,
 ) -> Result<Runtime> {
+    let config = Config {
+        execution: if gpu { Execution::Gpu } else { Execution::Cpu },
+        face_detector: FaceDetector::bundled(),
+    };
+    prepare_with(assets_root, selection, &config, cancellation, on_progress).await
+}
+
+/// Downloads what `config` needs and loads it: the ONNX Runtime build for its
+/// execution (the CUDA build only for [`Execution::Cuda`]), and the models,
+/// with a custom face detector in place of the bundled one. CUDA has to
+/// start, and a custom face detector has to have the bundled one's format.
+pub async fn prepare_with(
+    assets_root: &Path,
+    selection: Selection,
+    config: &Config,
+    cancellation: CancellationToken,
+    on_progress: impl FnMut(AssetDownloadProgress) + Send,
+) -> Result<Runtime> {
     ensure_dynamic_loading_supported()?;
+    let spec = ensure_execution_supported(config.execution)?;
     let lease = RuntimeLease::acquire(&INDEXING_RUNTIME_ACTIVE)?;
-    let spec = current_ort_archive()?;
     let store = AssetStore::new(assets_root);
     let ort_asset = spec.asset()?;
     repair_incomplete_zip_ort(&store, spec, &ort_asset);
@@ -374,20 +565,37 @@ pub async fn prepare_cancellable(
     check_cancelled(&cancellation)?;
     load_ort(&ort_library_path)?;
     indexing::release_ml_runtime();
-    configure_execution(gpu);
-    let model_paths = ml_assets::indexing_model_paths(
+    configure_execution(config.execution);
+    let mut model_paths = ml_assets::indexing_model_paths(
         &store,
         selection.faces,
         selection.clip,
         selection.pets,
         ModelFormat::Onnx,
     );
+    if let (true, Some(path)) = (selection.faces, config.face_detector.path()) {
+        indexing::check_face_detector(&path.to_string_lossy()).map_err(|error| {
+            Error::FaceDetectorFormat {
+                path: path.to_owned(),
+                error,
+            }
+        })?;
+        model_paths.face_detection = path.to_string_lossy().into_owned();
+    }
+    if config.execution == Execution::Cuda {
+        let model = [&model_paths.face_detection, &model_paths.clip_image]
+            .into_iter()
+            .find(|path| !path.is_empty())
+            .ok_or(Error::AssetsMissing)?;
+        indexing::start_cuda(model).map_err(|error| Error::CudaStart(error.to_string()))?;
+    }
     indexing::init_ml_runtime(model_paths.clone());
 
     Ok(Runtime {
         model_paths,
         selection,
-        gpu,
+        execution: config.execution,
+        face_detector: config.face_detector.clone(),
         ort_library_path,
         _lease: lease,
     })
@@ -466,9 +674,11 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
-fn configure_execution(gpu: bool) {
+fn configure_execution(execution: Execution) {
+    let gpu = execution == Execution::Gpu;
     indexing::set_ml_execution_config(gpu);
     indexing::set_coreml_enabled(gpu);
+    indexing::set_cuda_enabled(execution == Execution::Cuda);
 }
 
 fn load_ort(library_path: &Path) -> Result<()> {
@@ -540,6 +750,7 @@ async fn ensure_ort_library(
                     spec.sha256,
                     spec.archive_name,
                     spec.library_name,
+                    spec.layout,
                     &token,
                 )
             })
@@ -560,6 +771,7 @@ fn extract_ort_tar_gz(
     expected_sha256: &str,
     archive_name: &str,
     library_name: &str,
+    layout: ArchiveLayout,
     cancellation: &CancellationToken,
 ) -> Result<PathBuf> {
     check_cancelled(cancellation)?;
@@ -577,17 +789,22 @@ fn extract_ort_tar_gz(
         if entry_type.is_dir() || entry_type.is_symlink() {
             continue;
         }
+        let raw_path = entry
+            .path()
+            .map_err(|error| map_extract_io("read archive entry path", error))?
+            .into_owned();
+        let Some(relative) = placed_path(
+            layout,
+            &clean_tar_path(&raw_path, archive_name)?,
+            archive_name,
+        ) else {
+            continue;
+        };
         if !entry_type.is_file() {
             return Err(Error::LoadRuntime(
                 "ONNX Runtime archive contains an unsupported entry type".to_string(),
             ));
         }
-
-        let raw_path = entry
-            .path()
-            .map_err(|error| map_extract_io("read archive entry path", error))?
-            .into_owned();
-        let relative = clean_tar_path(&raw_path, archive_name)?;
         let destination = target_dir.join(&relative);
         #[cfg(unix)]
         let executable = entry
@@ -624,6 +841,22 @@ fn extract_ort_tar_gz(
         false,
     )?;
     Ok(library_path)
+}
+
+/// Where `layout` puts an archive file, relative to the asset directory, or
+/// `None` when it is not extracted.
+fn placed_path(layout: ArchiveLayout, clean: &Path, archive_name: &str) -> Option<PathBuf> {
+    match layout {
+        ArchiveLayout::Flat => Some(clean.to_owned()),
+        ArchiveLayout::LibraryDir { dir, skip } => {
+            let name = clean.file_name()?;
+            (clean.parent() == Some(Path::new(dir))
+                && !skip.iter().any(|skipped| name == *skipped)
+                && name != EXTRACT_STAMP_FILE
+                && name != archive_name)
+                .then(|| PathBuf::from(name))
+        }
+    }
 }
 
 fn clean_tar_path(raw: &Path, archive_name: &str) -> Result<PathBuf> {
@@ -824,6 +1057,172 @@ mod tests {
     }
 
     #[test]
+    fn without_cuda_every_platform_keeps_its_archive() {
+        for archive in ORT_ARCHIVES {
+            for execution in [Execution::Cpu, Execution::Gpu] {
+                assert_eq!(
+                    ort_archive_for(execution, archive.os, archive.arch).unwrap(),
+                    archive
+                );
+            }
+            assert_eq!(archive.version, ORT_VERSION);
+            assert_eq!(archive.url_prefix, ORT_RELEASE_URL_PREFIX);
+            assert_eq!(archive.layout, ArchiveLayout::Flat);
+        }
+    }
+
+    #[test]
+    fn cuda_uses_microsofts_build_on_linux_x64_only() {
+        let cuda = ort_archive_for(Execution::Cuda, "linux", "x86_64").unwrap();
+        assert_eq!(cuda, &CUDA_ORT_ARCHIVE);
+        assert_eq!(
+            cuda.url(),
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-gpu_cuda12-1.31.0.tgz"
+        );
+        assert_eq!(cuda.sha256.len(), 64);
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "aarch64"),
+            ("windows", "x86_64"),
+        ] {
+            assert!(matches!(
+                ort_archive_for(Execution::Cuda, os, arch),
+                Err(Error::CudaUnsupported { os: o, arch: a }) if (o, a) == (os, arch)
+            ));
+        }
+
+        // Both builds are kept side by side.
+        let root = TempDir::new().unwrap();
+        let store = AssetStore::new(root.path());
+        let default = OrtArchive::for_target("linux", "x86_64").unwrap();
+        let default_dir = store.asset_dir(&default.asset().unwrap());
+        let cuda_dir = store.asset_dir(&cuda.asset().unwrap());
+        assert_ne!(default_dir, cuda_dir);
+        assert!(!cuda_dir.starts_with(&default_dir) && !default_dir.starts_with(&cuda_dir));
+        assert_eq!(
+            cuda.library_path(&store).unwrap(),
+            root.path()
+                .join("onnx-runtime/1.31.0/linux-x64-cuda12/libonnxruntime.so.1.31.0")
+        );
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[tokio::test]
+    async fn cuda_is_refused_elsewhere_before_anything_is_downloaded() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        if ensure_dynamic_loading_supported().is_err() {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        let config = Config {
+            execution: Execution::Cuda,
+            face_detector: FaceDetector::bundled(),
+        };
+        let result = prepare_with(
+            root.path(),
+            Selection::indexing(false),
+            &config,
+            CancellationToken::default(),
+            |_| panic!("nothing is downloaded"),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::CudaUnsupported { .. })));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_cuda_archive_extracts_only_its_runtime_libraries() {
+        let root = TempDir::new().unwrap();
+        let spec = &CUDA_ORT_ARCHIVE;
+        let lib = |name: &str| format!("onnxruntime-linux-x64-gpu_cuda12-1.31.0/lib/{name}");
+        let archive_bytes = build_tar_gz(
+            &[
+                (&lib("libonnxruntime.so.1.31.0"), b"ort-core", 0o755),
+                (&lib("libonnxruntime_providers_cuda.so"), b"ort-cuda", 0o755),
+                (
+                    &lib("libonnxruntime_providers_shared.so"),
+                    b"ort-shared",
+                    0o755,
+                ),
+                (&lib("libonnxruntime_providers_tensorrt.so"), b"trt", 0o755),
+                (
+                    &lib("cmake/onnxruntime/onnxruntimeConfig.cmake"),
+                    b"cmake",
+                    0o644,
+                ),
+                (&lib("pkgconfig/libonnxruntime.pc"), b"pc", 0o644),
+                (
+                    "onnxruntime-linux-x64-gpu_cuda12-1.31.0/include/onnxruntime_c_api.h",
+                    b"h",
+                    0o644,
+                ),
+                (
+                    "onnxruntime-linux-x64-gpu_cuda12-1.31.0/LICENSE",
+                    b"MIT",
+                    0o644,
+                ),
+            ],
+            &[
+                (&lib("libonnxruntime.so.1"), "libonnxruntime.so.1.31.0"),
+                (&lib("libonnxruntime.so"), "libonnxruntime.so.1"),
+            ],
+        );
+        let archive_path = root.path().join(spec.archive_name);
+        fs::write(&archive_path, &archive_bytes).unwrap();
+
+        let extracted = extract_ort_tar_gz(
+            &archive_path,
+            root.path(),
+            &sha256_hex(&archive_bytes),
+            spec.archive_name,
+            spec.library_name,
+            spec.layout,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+
+        assert_eq!(extracted, root.path().join(spec.library_name));
+        let mut names: Vec<String> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                EXTRACT_STAMP_FILE,
+                "libonnxruntime.so.1.31.0",
+                "libonnxruntime_providers_cuda.so",
+                "libonnxruntime_providers_shared.so",
+                spec.archive_name,
+            ]
+        );
+        assert_eq!(
+            fs::read(root.path().join("libonnxruntime_providers_cuda.so")).unwrap(),
+            b"ort-cuda"
+        );
+    }
+
+    #[test]
+    fn custom_face_detectors_are_identified_by_their_digest() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("detector.onnx");
+        fs::write(&path, b"model bytes").unwrap();
+
+        let custom = FaceDetector::custom(&path).unwrap();
+
+        assert_eq!(
+            custom.id(),
+            format!("custom:{}", &sha256_hex(b"model bytes")[..12])
+        );
+        assert_eq!(custom.path(), Some(path.as_path()));
+        assert_eq!(FaceDetector::bundled().id(), "tiled-v1");
+        assert_eq!(FaceDetector::bundled().path(), None);
+        assert!(FaceDetector::custom(&root.path().join("missing.onnx")).is_err());
+    }
+
+    #[test]
     fn selection_helpers_reflect_flags() {
         assert_eq!(
             Selection::indexing(false),
@@ -878,6 +1277,7 @@ mod tests {
             &digest,
             archive_name,
             library_name,
+            ArchiveLayout::Flat,
             &CancellationToken::default(),
         )
         .unwrap();
@@ -949,6 +1349,7 @@ mod tests {
                 &sha256_hex(&archive_bytes),
                 archive_name,
                 "libonnxruntime.so.1.31.0",
+                ArchiveLayout::Flat,
                 &cancelled,
             ),
             Err(Error::Download(DownloadError::Cancelled))
@@ -1063,6 +1464,7 @@ mod tests {
                     &sha256_hex(&archive_bytes),
                     archive_name,
                     "libonnxruntime.1.31.0.dylib",
+                    ArchiveLayout::Flat,
                     &CancellationToken::default(),
                 ),
                 Err(Error::LoadRuntime(_))

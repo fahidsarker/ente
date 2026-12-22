@@ -431,7 +431,7 @@ Added new faces to 4 named people.
 
 `ml index` covers the photos, videos and Live Photos you own, including hidden and archived ones, newest first. Files others share with you are not indexed; their owner's devices do that. As in Ente Desktop, a video is indexed from its thumbnail and a Live Photo from its photo, and other files over 100 MB are not indexed. `--album` limits the run to one album.
 
-The first run downloads the models and the ONNX Runtime library, about 200 MB, into the CLI home, where all your accounts share them. For each photo, the CLI then downloads the original, up to 4 at a time, and does not keep it. The models run on the GPU when they can, with CoreML on macOS and WebGPU on Linux and Windows; `--cpu` uses only the CPU.
+The first run downloads the models and the ONNX Runtime library, about 200 MB, into the CLI home, where all your accounts share them. For each photo, the CLI then downloads the original, up to 4 at a time, and does not keep it. The models run on the GPU when they can, with CoreML on macOS and WebGPU on Linux and Windows; `--cpu` uses only the CPU. On Linux with an NVIDIA GPU, `--cuda` runs them with CUDA; see [Run on an NVIDIA GPU](#run-on-an-nvidia-gpu).
 
 A large library can take many hours, so you can leave it running overnight. On a Mac, keep the computer awake with:
 
@@ -459,7 +459,8 @@ Network errors never mark a file as failed. The CLI retries, then leaves the fil
 - `indexed`, `alreadyIndexed`, `failed`, `skippedFailed` (failed in an earlier run), `retryLater`, and `conflicts` (another device saved results at the same time): how many files ended each way.
 - `failedByReason`: an object with a count per reason, such as `decode` or `too_large`.
 - `faces`, `petsIndexed`, `clusteredFaces`, `peopleUpdated`, and `peopleConflicts` (people changed elsewhere meanwhile; run again to update them).
-- `accelerator`: `coreml`, `webgpu` or `cpu`, or `null` when nothing was indexed.
+- `filesUpgraded` and `facesAdded`: with [`--override`](#add-faces-to-photos-other-devices-indexed), how many files other devices indexed got faces added, and how many faces they got. `notUpgraded`: how many of those files were left as they were because their face results are for an image of another size.
+- `accelerator`: `coreml`, `webgpu`, `cuda` or `cpu`, or `null` when nothing was indexed.
 
 ### See what is indexed
 
@@ -520,6 +521,71 @@ ID                NAME          DATE                 SCORE
 ```
 
 `ml search` finds indexed files that show what you describe, best match first, like magic search in the Ente apps. The text is compared on your computer and is not sent anywhere. Files with a score below 0.175 are left out. Hidden and archived files are included, and files others share with you are not. The first search downloads the text model, about 70 MB, and ONNX Runtime if it is not there yet; after that, search works with `--offline`. To search names and captions instead, use `file list --search`.
+
+### Find more faces
+
+`ml index` finds more faces than the Ente apps, in the files it indexes itself. Like the apps, it looks for faces in the whole photo; for a photo larger than 1280 pixels, it then also looks in overlapping 1280-pixel tiles of it, which finds faces too small for the first pass, such as people in the background of a group photo. A face found only in a tile is kept when it is at least 32 pixels across. This takes longer than the apps' single pass. The results use the same models and format as the apps, which show the faces in People once they sync.
+
+To try another face detector, pass an ONNX model with `--face-detector`:
+
+```sh
+ente photos ml index --face-detector ~/models/face-detector.onnx
+```
+
+It has to take and return what the bundled YOLOv5-face detector does: one float input of shape `[1, 3, 640, 640]`, and an output of rows of 16 values (box, score, five landmarks and class). The run stops before indexing if it doesn't, and says what differs. The model is not downloaded or checked against a known digest; it runs with tiles as well.
+
+### Add faces to photos other devices indexed
+
+Files that an Ente app already indexed keep the faces it found. With `--override`, `ml index` also looks for faces in those files you own, as above, and adds the faces it finds to theirs:
+
+```sh
+ente photos ml index --override
+```
+
+```
+Indexing 6022 files.
+Preparing the machine learning models.
+Added 1342 faces to 5990 files other devices indexed.
+Indexed 32 files with CoreML, finding 41 faces.
+Already indexed: 0 files.
+```
+
+`--override` only adds faces. A face already there keeps its ID, box, landmarks, embedding, blur and score, so the people you named keep all their faces; a new face that overlaps one of them is left out. If the earlier result said the photo has no faces, that entry goes when faces are found. Search by description is not changed. Each file needs its original downloaded and the faces looked for again, so a first `--override` run takes about as long as indexing the library.
+
+The results record which face detector looked at the file (`cliEnhance` in the file's machine learning data, which the apps ignore and keep). Running `--override` again skips the files that are done, even on another computer; with another `--face-detector`, it goes through them again, still only adding faces. If an app indexes a file again later and leaves the record out, the next `--override` run looks at that file again.
+
+A file whose saved face results are for an image of another size, for example because another app read the photo's orientation differently, is left as it was; the summary counts these files. The apps read at most about 450 faces of a file, so if runs with several face detectors would add more, the file is left as it was and listed as failed (`the machine learning result is too large`). `--override` does not change files others share with you.
+
+### Run on an NVIDIA GPU
+
+On Linux on x64 with an NVIDIA GPU, `--cuda` runs the models with CUDA:
+
+```sh
+ente photos ml index --cuda
+```
+
+The first run with `--cuda` downloads Microsoft's ONNX Runtime build with CUDA, about 450 MB, and keeps it next to the usual one; runs without `--cuda` keep using the usual one and never download it. The models and results are the same either way. The build needs the NVIDIA driver, the CUDA 12 runtime libraries (`libcudart.so.12`, cuBLAS, cuRAND and NVRTC) and cuDNN 9, and glibc 2.28 or later. If CUDA can't start, the run stops and shows ONNX Runtime's error, which names the missing library; it does not fall back to the CPU. Check what is installed with `nvidia-smi` and `ldconfig -p | grep -E "cudnn|cublas"`. `--cuda` cannot be combined with `--cpu`.
+
+`--cuda` makes it practical to index a large library, or to run `--override` over it, on a rented GPU such as a Google Colab notebook. There, [build ente from source](./install.md#build-from-source), since the released Linux builds can't load the machine learning runtime:
+
+```sh
+apt-get install -y build-essential pkg-config libdbus-1-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+git clone https://github.com/ente/ente.git && cd ente/rust
+cargo install --locked --path apps/cli --root /content/ente-cli
+export PATH="/content/ente-cli/bin:$PATH"
+```
+
+A notebook has no credential store, so set up the CLI home and vault key as on any [headless machine](./accounts.md#set-up-a-headless-machine), log in, then run:
+
+```sh
+ente photos ml index --cuda --override
+```
+
+Linux x64 builds include CUDA support, so no extra build option is needed. If a Colab image lacks a CUDA or cuDNN library, install it with `pip install nvidia-cudnn-cu12 nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-curand-cu12 nvidia-cuda-nvrtc-cu12` and add the `lib` folders of those packages to `LD_LIBRARY_PATH`. To avoid downloading the models and runtime in every session, point the CLI home at Google Drive with `ENTE_CLI_HOME`. Markers are saved with each file's results on your account, so a new session skips the files that are done.
+
+To index your photos there, the CLI decrypts them on that machine, as it does on your computer; with Colab, that is a machine run by Google. Log out (`ente account logout`) when you're done.
 
 ### Pets
 

@@ -4,6 +4,9 @@ edition.workspace = true
 publish = false
 
 [features]
+# The CUDA execution provider for `ml index --cuda`; the CLI turns it on for
+# Linux x64.
+cuda = ["ente-ml/cuda"]
 ml-assets = []
 
 [dependencies]
@@ -16,6 +19,7 @@ flate2.workspace = true
 log.workspace = true
 ort = { workspace = true, features = ["load-dynamic"] }
 serde_json.workspace = true
+sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -24,7 +28,6 @@ tokio = { workspace = true, features = ["rt"] }
 [dev-dependencies]
 image.workspace = true
 mockito.workspace = true
-sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 zip.workspace = true
 

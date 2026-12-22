@@ -22,7 +22,9 @@ mod providers;
 mod webgpu;
 
 pub(in crate::inference) use providers::ExecutionProvider;
-pub(crate) use providers::{set_coreml_enabled, set_kleidiai_enabled};
+pub(crate) use providers::{
+    cuda_supported, set_coreml_enabled, set_cuda_enabled, set_kleidiai_enabled,
+};
 pub(crate) use webgpu::set_enabled as set_webgpu_enabled;
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -79,6 +81,7 @@ impl InferenceBackend for OrtBackend {
             coreml: provider == ExecutionProvider::CoreMl,
             webgpu: provider == ExecutionProvider::WebGpu,
             litert: false,
+            cuda: provider == ExecutionProvider::Cuda,
         }
     }
 
@@ -158,6 +161,61 @@ impl InferenceBackend for OrtBackend {
     ) -> MlResult<Self::Session> {
         providers::build_session(request, cache.map(PathBuf::as_path)).map(OrtSession)
     }
+}
+
+/// Starts CUDA for `model_path`, returning ONNX Runtime's error when it
+/// can't, such as when the CUDA or cuDNN libraries are missing.
+pub(crate) fn start_cuda(model_path: &str) -> MlResult<()> {
+    if !cuda_supported() {
+        return Err(MlError::Runtime(
+            "this build does not include the CUDA execution provider".to_string(),
+        ));
+    }
+    providers::probe_session(model_path, ExecutionProvider::Cuda).map(drop)
+}
+
+/// The element type and shape of a model input or output; dynamic dimensions
+/// are negative.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TensorSignature {
+    pub(crate) float: bool,
+    pub(crate) element_type: String,
+    pub(crate) shape: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModelSignature {
+    pub(crate) inputs: Vec<TensorSignature>,
+    pub(crate) outputs: Vec<TensorSignature>,
+}
+
+/// Loads `model_path` on the CPU and reads its inputs and outputs.
+pub(crate) fn model_signature(model_path: &str) -> MlResult<ModelSignature> {
+    let session = providers::probe_session(model_path, ExecutionProvider::Cpu)?;
+    let signature = |dtype: &ValueType| match dtype {
+        ValueType::Tensor { ty, shape, .. } => TensorSignature {
+            float: matches!(ty, TensorElementType::Float32 | TensorElementType::Float16),
+            element_type: ty.to_string(),
+            shape: shape.to_vec(),
+        },
+        other => TensorSignature {
+            float: false,
+            element_type: other.to_string(),
+            shape: Vec::new(),
+        },
+    };
+    Ok(ModelSignature {
+        inputs: session
+            .inputs()
+            .iter()
+            .map(|input| signature(input.dtype()))
+            .collect(),
+        outputs: session
+            .outputs()
+            .iter()
+            .map(|output| signature(output.dtype()))
+            .collect(),
+    })
 }
 
 #[derive(Debug)]
@@ -403,6 +461,7 @@ mod tests {
                 coreml: true,
                 webgpu: false,
                 litert: false,
+                cuda: false,
             }
         );
         assert_eq!(
@@ -411,6 +470,7 @@ mod tests {
                 coreml: false,
                 webgpu: true,
                 litert: false,
+                cuda: false,
             }
         );
         assert_eq!(

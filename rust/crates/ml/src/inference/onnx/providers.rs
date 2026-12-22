@@ -14,6 +14,8 @@ use std::{
     },
 };
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use ort::ep::CUDA;
 #[cfg(target_os = "android")]
 use ort::ep::XNNPACK;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -44,6 +46,7 @@ pub(crate) enum ExecutionProvider {
     CoreMl,
     WebGpu,
     Xnnpack,
+    Cuda,
     Cpu,
 }
 
@@ -53,6 +56,7 @@ impl ExecutionProvider {
             Self::CoreMl => Some("CoreML"),
             Self::WebGpu => Some("WebGPU"),
             Self::Xnnpack => Some("XNNPACK"),
+            Self::Cuda => Some("CUDA"),
             Self::Cpu => None,
         }
     }
@@ -113,6 +117,8 @@ fn provider_attempt(
         },
         #[cfg(target_os = "android")]
         ExecutionProvider::Xnnpack => xnnpack_attempt(),
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        ExecutionProvider::Cuda => cuda_attempt(),
         _ => unreachable!("provider is not available on this platform"),
     }
 }
@@ -135,6 +141,9 @@ static KLEIDIAI_ENABLED: AtomicBool = AtomicBool::new(true);
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 static COREML_ENABLED: AtomicBool = AtomicBool::new(true);
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+static CUDA_ENABLED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn set_kleidiai_enabled(enabled: bool) {
     KLEIDIAI_ENABLED.store(enabled, Ordering::Relaxed);
 }
@@ -144,6 +153,41 @@ pub(crate) fn set_coreml_enabled(enabled: bool) {
     COREML_ENABLED.store(enabled, Ordering::Relaxed);
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     let _ = enabled;
+}
+
+/// Whether this build can run models with CUDA.
+pub(crate) const fn cuda_supported() -> bool {
+    cfg!(all(feature = "cuda", target_os = "linux"))
+}
+
+/// Runs the GPU-preferring models with CUDA only, without falling back to
+/// another provider when CUDA can't start.
+pub(crate) fn set_cuda_enabled(enabled: bool) {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    CUDA_ENABLED.store(enabled, Ordering::Relaxed);
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let _ = enabled;
+}
+
+fn cuda_enabled() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let enabled = CUDA_ENABLED.load(Ordering::Relaxed);
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let enabled = false;
+    enabled
+}
+
+/// Builds a session for `model_path` with `provider` alone, so that an
+/// accelerator that can't start fails here instead of during indexing.
+pub(super) fn probe_session(model_path: &str, provider: ExecutionProvider) -> MlResult<Session> {
+    build_session(
+        &SessionBuildRequest {
+            provider,
+            model_path,
+            gpu_options: None,
+        },
+        None,
+    )
 }
 
 pub(super) fn build_session(
@@ -178,7 +222,15 @@ pub(super) fn build_session(
 }
 
 pub(super) fn plan_providers(mode: ExecutionMode) -> Vec<ExecutionProvider> {
+    plan_providers_with(mode, cuda_enabled())
+}
+
+fn plan_providers_with(mode: ExecutionMode, cuda: bool) -> Vec<ExecutionProvider> {
     match mode {
+        // No fallback: a run that asked for CUDA must not quietly use the CPU.
+        ExecutionMode::PlatformDefault | ExecutionMode::GpuPreferred if cuda => {
+            vec![ExecutionProvider::Cuda]
+        }
         ExecutionMode::PlatformDefault => platform_default_providers(),
         ExecutionMode::GpuPreferred => platform_default_providers()
             .into_iter()
@@ -308,6 +360,19 @@ fn xnnpack_provider() -> ExecutionProviderDispatch {
         .error_on_failure()
 }
 
+// CUDA is registered on its own and fails the session when it can't start
+// (missing CUDA or cuDNN libraries). Nodes without a CUDA kernel still run on
+// ONNX Runtime's CPU kernels, as in any CUDA session. TF32 stays off so results
+// match the CPU's FP32 results that the other apps compute.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn cuda_attempt() -> ProviderAttempt {
+    ProviderAttempt {
+        providers: vec![CUDA::default().with_tf32(false).build().error_on_failure()],
+        disable_intra_op_spinning: false,
+        disable_cpu_fallback: false,
+    }
+}
+
 #[cfg(target_os = "android")]
 fn xnnpack_attempt() -> ProviderAttempt {
     ProviderAttempt {
@@ -367,6 +432,24 @@ mod tests {
     }
 
     #[test]
+    fn cuda_runs_gpu_models_without_fallback_and_cpu_models_on_the_cpu() {
+        use super::plan_providers_with;
+
+        for mode in [ExecutionMode::PlatformDefault, ExecutionMode::GpuPreferred] {
+            assert_eq!(
+                plan_providers_with(mode, true),
+                vec![ExecutionProvider::Cuda]
+            );
+            assert!(!plan_providers_with(mode, false).contains(&ExecutionProvider::Cuda));
+        }
+        assert_eq!(
+            plan_providers_with(ExecutionMode::CpuOnly, true),
+            vec![ExecutionProvider::Cpu]
+        );
+        assert_eq!(ExecutionProvider::Cuda.label(), Some("CUDA"));
+    }
+
+    #[test]
     fn ocr_options_preserve_default_and_cpu_fallback_configuration() {
         let providers = [
             ExecutionProvider::Cpu,
@@ -397,6 +480,7 @@ mod tests {
                     ExecutionProvider::WebGpu => (true, 1),
                     ExecutionProvider::Cpu => (false, 1),
                     ExecutionProvider::Xnnpack => (false, 2),
+                    ExecutionProvider::Cuda => (false, 1),
                 };
                 assert_eq!(ocr.disable_cpu_fallback, strict);
                 assert_eq!(ocr.providers.len(), provider_count);

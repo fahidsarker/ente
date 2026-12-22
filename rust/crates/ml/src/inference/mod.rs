@@ -11,7 +11,12 @@ mod tensor;
 
 pub use golden_test::tooling as golden_tooling;
 pub(crate) use litert::{set_gpu_program_cache_dir, set_library_path as set_litert_library_path};
-pub(crate) use onnx::{set_coreml_enabled, set_kleidiai_enabled, set_webgpu_enabled};
+#[cfg(test)]
+pub(crate) use onnx::TensorSignature;
+pub(crate) use onnx::{
+    ModelSignature, cuda_supported, model_signature, set_coreml_enabled, set_cuda_enabled,
+    set_kleidiai_enabled, set_webgpu_enabled, start_cuda,
+};
 
 use backend::ProviderPlan;
 pub(crate) use backend::{
@@ -1203,6 +1208,7 @@ mod tests {
                 coreml: provider == FakeProvider::CoreMl,
                 webgpu: provider == FakeProvider::WebGpu,
                 litert: false,
+                cuda: false,
             }
         }
 
@@ -1445,6 +1451,7 @@ mod tests {
                 coreml: true,
                 webgpu: false,
                 litert: false,
+                cuda: false,
             }
         );
         with_fake_state(|state| {
@@ -1493,6 +1500,7 @@ mod tests {
                 coreml: false,
                 webgpu: true,
                 litert: false,
+                cuda: false,
             }
         );
         assert!(!has_canary(&temp));

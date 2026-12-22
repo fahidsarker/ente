@@ -47,6 +47,43 @@ fn ml_index_enable_and_disable_need_the_network_and_no_album() {
 }
 
 #[test]
+fn ml_index_refuses_cuda_with_cpu_or_off_linux_x64_and_unreadable_detectors() {
+    let server = Server::new();
+    let home = TestHome::new();
+    home.seed(&server.url());
+    let error = failure(&home.run(&["photos", "ml", "index", "--cuda", "--cpu"]));
+    assert!(
+        error.contains("'--cuda' cannot be used with '--cpu'"),
+        "{error}"
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let error = failure(&home.run(&["photos", "ml", "index", "--cuda"]));
+        let expected = format!(
+            "--cuda needs Linux on x64 with an NVIDIA GPU, not {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        assert!(error.contains(&expected), "{error}");
+    }
+    let missing = home.dir.path().join("missing.onnx");
+    let error = failure(&home.run(&[
+        "photos",
+        "ml",
+        "index",
+        "--face-detector",
+        missing.to_str().unwrap(),
+    ]));
+    assert!(
+        error.contains(&format!(
+            "cannot read the face detector {}",
+            missing.display()
+        )),
+        "{error}"
+    );
+}
+
+#[test]
 fn ml_index_enable_turns_machine_learning_on_only_when_off() {
     let mut server = Server::new();
     let home = TestHome::new();

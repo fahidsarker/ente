@@ -79,7 +79,7 @@ pub(crate) fn greedy_non_max_suppression<D: NmsDetection>(
     retained
 }
 
-fn calculate_iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+pub(crate) fn calculate_iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
     let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
 

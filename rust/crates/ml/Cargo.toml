@@ -4,6 +4,9 @@ edition.workspace = true
 
 [features]
 apple-decoder = ["ente-image/apple-decoder"]
+# The CUDA execution provider. Only Linux uses it; the CUDA libraries come from
+# the ONNX Runtime build loaded at runtime.
+cuda = ["ort/cuda"]
 default = []
 ml-assets = []
 

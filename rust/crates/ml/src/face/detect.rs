@@ -1,6 +1,6 @@
 use crate::{
     error::{MlError, MlResult},
-    inference::{BackendSession, BorrowedFloatTensor, EngineKind, FloatTensorData},
+    inference::{BackendSession, BorrowedFloatTensor, EngineKind, FloatTensorData, ModelSignature},
     models::Model,
     postprocess::{NmsDetection, YoloOutputRow, greedy_non_max_suppression},
     preprocess::{YOLO_INPUT_SIZE, YoloInput},
@@ -8,7 +8,7 @@ use crate::{
     types::FaceDetection,
 };
 
-const IOU_THRESHOLD: f32 = 0.4;
+pub(super) const IOU_THRESHOLD: f32 = 0.4;
 const MIN_SCORE_THRESHOLD: f32 = 0.5;
 const YOLO_ROW_LEN: usize = 16;
 const YOLO_LANDMARKS: std::ops::Range<usize> = 5..15;
@@ -31,6 +31,71 @@ impl DetectorHead {
             _ => Self::Decoded,
         }
     }
+}
+
+/// How a face detector model differs from the bundled YOLOv5-face detector's
+/// format: one float input of shape `[1, 3, 640, 640]`, and a float output of
+/// rows of 16 values (box, score, five landmarks, class).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FaceDetectorFormatError {
+    #[error("the face detector can't be loaded: {0}")]
+    Load(String),
+    #[error("the face detector has {0} inputs; expected 1")]
+    InputCount(usize),
+    #[error("the face detector's input is {0}; expected float")]
+    InputType(String),
+    #[error("the face detector's input shape is {0:?}; expected [1, 3, 640, 640]")]
+    InputShape(Vec<i64>),
+    #[error("the face detector has no outputs")]
+    NoOutput,
+    #[error("the face detector's first output is {0}; expected float")]
+    OutputType(String),
+    #[error("the face detector's first output shape is {0:?}; expected rows of 16 values")]
+    OutputShape(Vec<i64>),
+}
+
+/// Checks a face detector's inputs and outputs against the format the
+/// detection code reads. Dynamic dimensions are accepted.
+pub(crate) fn check_face_detector_signature(
+    signature: &ModelSignature,
+) -> Result<(), FaceDetectorFormatError> {
+    let fits = |dimension: i64, expected: i64| dimension == expected || dimension < 0;
+    let [input] = signature.inputs.as_slice() else {
+        return Err(FaceDetectorFormatError::InputCount(signature.inputs.len()));
+    };
+    if !input.float {
+        return Err(FaceDetectorFormatError::InputType(
+            input.element_type.clone(),
+        ));
+    }
+    let expected_input = [1, 3, YOLO_INPUT_SIZE as i64, YOLO_INPUT_SIZE as i64];
+    if input.shape.len() != expected_input.len()
+        || !input
+            .shape
+            .iter()
+            .zip(expected_input)
+            .all(|(&dimension, expected)| fits(dimension, expected))
+    {
+        return Err(FaceDetectorFormatError::InputShape(input.shape.clone()));
+    }
+    let output = signature
+        .outputs
+        .first()
+        .ok_or(FaceDetectorFormatError::NoOutput)?;
+    if !output.float {
+        return Err(FaceDetectorFormatError::OutputType(
+            output.element_type.clone(),
+        ));
+    }
+    let rows_fit = match output.shape.as_slice() {
+        [_, row] => *row == YOLO_ROW_LEN as i64,
+        [batch, _, row] => fits(*batch, 1) && *row == YOLO_ROW_LEN as i64,
+        _ => false,
+    };
+    if !rows_fit {
+        return Err(FaceDetectorFormatError::OutputShape(output.shape.clone()));
+    }
+    Ok(())
 }
 
 impl NmsDetection for FaceDetection {
@@ -178,12 +243,80 @@ fn postprocess_face_tensor<T: FloatTensorData>(
 
 #[cfg(test)]
 mod tests {
-    use crate::postprocess::MAX_DETECTIONS_PER_IMAGE;
+    use crate::{
+        inference::{ModelSignature, TensorSignature},
+        postprocess::MAX_DETECTIONS_PER_IMAGE,
+    };
 
     use super::{
-        DetectorHead, FaceDetection, IOU_THRESHOLD, YOLO_ROW_LEN, decode_raw_head,
-        greedy_non_max_suppression,
+        DetectorHead, FaceDetection, FaceDetectorFormatError, IOU_THRESHOLD, YOLO_ROW_LEN,
+        check_face_detector_signature, decode_raw_head, greedy_non_max_suppression,
     };
+
+    fn tensor(element_type: &str, shape: &[i64]) -> TensorSignature {
+        TensorSignature {
+            float: element_type.starts_with("f"),
+            element_type: element_type.to_string(),
+            shape: shape.to_vec(),
+        }
+    }
+
+    fn detector(inputs: Vec<TensorSignature>, outputs: Vec<TensorSignature>) -> ModelSignature {
+        ModelSignature { inputs, outputs }
+    }
+
+    #[test]
+    fn detector_format_accepts_the_bundled_shape_and_dynamic_dimensions() {
+        let bundled = detector(
+            vec![tensor("f32", &[1, 3, 640, 640])],
+            vec![tensor("f32", &[1, 25200, 16])],
+        );
+        assert_eq!(check_face_detector_signature(&bundled), Ok(()));
+        let dynamic = detector(
+            vec![tensor("f16", &[-1, 3, 640, 640])],
+            vec![tensor("f16", &[-1, 16]), tensor("f32", &[1, 7])],
+        );
+        assert_eq!(check_face_detector_signature(&dynamic), Ok(()));
+    }
+
+    #[test]
+    fn detector_format_names_what_differs() {
+        let output = || vec![tensor("f32", &[1, 25200, 16])];
+        for (signature, expected) in [
+            (
+                detector(vec![tensor("f32", &[1, 3, 640, 640]); 2], output()),
+                FaceDetectorFormatError::InputCount(2),
+            ),
+            (
+                detector(vec![tensor("i64", &[1, 3, 640, 640])], output()),
+                FaceDetectorFormatError::InputType("i64".into()),
+            ),
+            (
+                detector(vec![tensor("f32", &[1, 3, 256, 256])], output()),
+                FaceDetectorFormatError::InputShape(vec![1, 3, 256, 256]),
+            ),
+            (
+                detector(vec![tensor("f32", &[1, 3, 640, 640])], Vec::new()),
+                FaceDetectorFormatError::NoOutput,
+            ),
+            (
+                detector(
+                    vec![tensor("f32", &[1, 3, 640, 640])],
+                    vec![tensor("f32", &[1, 25200, 85])],
+                ),
+                FaceDetectorFormatError::OutputShape(vec![1, 25200, 85]),
+            ),
+            (
+                detector(
+                    vec![tensor("f32", &[1, 3, 640, 640])],
+                    vec![tensor("i32", &[1, 25200, 16])],
+                ),
+                FaceDetectorFormatError::OutputType("i32".into()),
+            ),
+        ] {
+            assert_eq!(check_face_detector_signature(&signature), Err(expected));
+        }
+    }
 
     const RAW_ROWS: usize = 25_200;
 
