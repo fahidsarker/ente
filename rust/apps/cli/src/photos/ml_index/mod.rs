@@ -13,14 +13,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
 use ente_core::{Session, http::Http};
-use ente_photos::{ml_consent, ml_data};
+use ente_photos::{ml_consent, ml_data, public_metadata::Current};
 use ente_photos_ml::{
     AssetDownloadProgress, CancellationToken, Config, Execution, FaceDetector, Runtime, Selection,
     batch::{self, BatchRemoteData},
     convert::JpegConverter,
     index::{
-        self, FaceOptions, FatalError, IndexOptions, NetworkError, Outcome, PermanentFailure,
-        Skipped,
+        self, FaceOptions, FatalError, IndexOptions, IndexedStats, NetworkError, OcrOptions,
+        OcrResult, Outcome, PermanentFailure, Skipped,
     },
     runtime,
     select::{self, IndexableFile},
@@ -159,7 +159,7 @@ pub async fn run(
     let report = Report::new(log);
     let _sink = logging::add_sink(report.clone());
     report.log(&format!(
-        "Starting ente photos ml index, CLI {}.{}{}{}{}",
+        "Starting ente photos ml index, CLI {}.{}{}{}{}{}",
         env!("CARGO_PKG_VERSION"),
         album.map_or_else(String::new, |album| format!(
             " Album: {}.",
@@ -168,6 +168,11 @@ pub async fn run(
         if args.cpu { " CPU only." } else { "" },
         if args.cuda { " CUDA." } else { "" },
         if args.pets { " With pets." } else { "" },
+        if args.ocr {
+            " With the text in photos in their captions."
+        } else {
+            ""
+        },
     ));
     if args.face_detector.is_some() || args.override_faces {
         report.log(&format!(
@@ -227,6 +232,12 @@ async fn index(
     }
     let library = library(&replica, album_id, session.user_id, &mut incomplete)?;
     let scope = library.files.iter().map(|file| file.id).collect();
+    // Captions are written on top of what was just synced.
+    let public_metadata = if args.ocr {
+        replica.public_metadata(&scope)?
+    } else {
+        HashMap::new()
+    };
     cache.download(&replica, &scope, &session, options).await?;
 
     if args.retry_failed {
@@ -247,7 +258,7 @@ async fn index(
         .iter()
         .filter(|f| failed.contains(&f.id) && !covered.contains(&f.id))
         .count();
-    let selected = if args.override_faces {
+    let selected = if args.override_faces || args.ocr {
         // Indexed files are looked at too, and counted as they settle.
         select::select_files(eligible, session.user_id, &HashSet::new(), &failed)
     } else {
@@ -267,6 +278,7 @@ async fn index(
         progress: progress.clone(),
         args,
         detector,
+        public_metadata: &public_metadata,
         user_id,
     };
     let (send_interrupt, interrupt) = watch::channel(false);
@@ -391,6 +403,8 @@ struct Indexer<'a> {
     progress: Arc<Progress>,
     args: &'a MlIndexArgs,
     detector: &'a FaceDetector,
+    /// Of the files in scope, with --ocr.
+    public_metadata: &'a HashMap<i64, Current>,
     user_id: i64,
 }
 
@@ -436,6 +450,10 @@ impl Indexer<'_> {
                 detector_id: self.detector.id(),
                 override_existing: self.args.override_faces,
                 user_id: self.user_id,
+            }),
+            ocr: self.args.ocr.then_some(OcrOptions {
+                user_id: self.user_id,
+                public_metadata: self.public_metadata,
             }),
         };
         self.progress.indexing(total, 0);
@@ -605,7 +623,7 @@ impl Indexer<'_> {
         };
         let prepared = runtime::prepare_with(
             &root,
-            Selection::indexing(self.args.pets),
+            Selection::indexing(self.args.pets).with_ocr(self.args.ocr),
             &config,
             cancellation.clone(),
             move |step: AssetDownloadProgress| {
@@ -630,6 +648,23 @@ impl Indexer<'_> {
         }
     }
 
+    /// Counts and logs what reading the text in a photo did.
+    fn read_text(&self, view: &mut MlIndexView, stats: &IndexedStats, name: &str) {
+        let id = stats.file_id;
+        let (count, did) = match stats.ocr {
+            Some(OcrResult::Captioned) => (&mut view.captioned, "its text is in its caption"),
+            Some(OcrResult::NoText) => (&mut view.no_text, "it has no text"),
+            Some(OcrResult::NoRoom) => (
+                &mut view.caption_full,
+                "its caption has no room for its text",
+            ),
+            None => return,
+        };
+        *count += 1;
+        self.report
+            .log(&format!("Read the text in file {id} ({name}): {did}."));
+    }
+
     /// Counts and logs what became of `file`, and records it when it failed
     /// because of the file itself. Returns why the run has to stop, if it
     /// does.
@@ -644,7 +679,14 @@ impl Indexer<'_> {
         let unreachable = streak.record(&outcome);
         let name = escape_controls(&file.name);
         let id = file.id;
+        if let Outcome::Indexed(stats) = &outcome {
+            self.read_text(view, stats, &name);
+        }
         let stop = match outcome {
+            Outcome::Indexed(stats) if stats.ocr_only => {
+                view.used(stats.used_coreml, stats.used_webgpu, stats.used_cuda);
+                None
+            }
             Outcome::Indexed(stats) if stats.upgraded => {
                 view.files_upgraded += 1;
                 view.faces_added += stats.face_count;

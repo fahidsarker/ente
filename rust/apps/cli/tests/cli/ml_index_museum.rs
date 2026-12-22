@@ -961,3 +961,180 @@ fn ml_index_override_adds_faces_to_phone_results_and_keeps_theirs() -> TestResul
         Ok(())
     })
 }
+
+#[cfg(all(feature = "ml-assets", unix))]
+#[test]
+fn ml_index_ocr_puts_the_text_in_photos_in_their_captions() -> TestResult {
+    Museum::run_async(|origin| async move {
+        let email = format!("ml-index-ocr-{}@example.org", Uuid::new_v4());
+        let owner = create_account(&origin, &email).await;
+        let home = TestHome::new();
+        link_assets(&home);
+        login(&home, "photos", &email, &["--host", &origin]);
+        success(home.run(&["photos", "ml", "enable"]));
+
+        let sign = include_bytes!("../../../../crates/photos-ml/tests/fixtures/bakery-sign.png");
+        let mut plain = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            320,
+            240,
+            image::Rgb([120, 160, 200]),
+        ))
+        .write_to(&mut plain, image::ImageFormat::Png)
+        .unwrap();
+        let (trips, trips_key) = create_album(&origin, &owner, "Trips", "album").await;
+        let mut files = Vec::new();
+        for (title, bytes) in [
+            ("sign.png", sign.as_slice()),
+            ("plain.png", plain.get_ref()),
+            ("long.png", sign.as_slice()),
+            ("phone.png", sign.as_slice()),
+        ] {
+            let metadata =
+                json!({"title": title, "fileType": 0, "creationTime": 1_700_000_000_000_000i64});
+            files.push(
+                upload_with_thumbnail(&origin, &owner, trips, &trips_key, bytes, b"x", metadata)
+                    .await,
+            );
+        }
+        let (sign_photo, sign_key) = &files[0];
+        let (plain_photo, plain_key) = &files[1];
+        let (long_photo, long_key) = &files[2];
+        // Indexed by a phone already: only its text is read.
+        let (phone_photo, phone_key) = &files[3];
+        save_phone_ml(&origin, &owner, *phone_photo, phone_key, (1200, 400), &[]).await;
+        // Saving metadata a file doesn't have yet stores version 2.
+        super::export::edit_file(
+            &origin,
+            &owner,
+            *sign_photo,
+            sign_key,
+            1,
+            json!({"caption": "Trip", "editedName": "Sign.png"}),
+        )
+        .await;
+        let long = "x".repeat(4970);
+        super::export::edit_file(
+            &origin,
+            &owner,
+            *long_photo,
+            long_key,
+            1,
+            json!({"caption": long}),
+        )
+        .await;
+
+        // A photo someone else shares with this account.
+        let friend_email = format!("ml-index-ocr-friend-{}@example.org", Uuid::new_v4());
+        let friend = create_account(&origin, &friend_email).await;
+        let (shared, shared_key) = create_album(&origin, &friend, "Shared", "album").await;
+        let keys = &owner.key_attributes;
+        let sealed = pq::seal(
+            shared_key.as_bytes(),
+            &pq::Recipient::new(
+                &keys.public_key,
+                keys.pq_key_attributes
+                    .as_ref()
+                    .map(|k| k.public_key.as_str()),
+            )?,
+            pq::COLLECTION_KEY,
+            &pq::aad(shared),
+        )?;
+        api(Method::POST, &origin, &friend, "/collections/share")
+            .json(&json!({"collectionID": shared, "email": email, "pqEncryptedKey": sealed.pq, "role": "VIEWER"}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let metadata =
+            json!({"title": "theirs.png", "fileType": 0, "creationTime": 1_700_000_000_000_000i64});
+        let (theirs, _) = upload_with_thumbnail(
+            &origin,
+            &friend,
+            shared,
+            &shared_key,
+            sign.as_slice(),
+            b"x",
+            metadata,
+        )
+        .await;
+
+        let caption = |file: i64| {
+            home.json(&["photos", "file", "view", &file.to_string()])["caption"].clone()
+        };
+        let index = ["photos", "ml", "index", "--cpu", "--ocr"];
+        let summary = home.json(&index);
+        assert_eq!(summary["selected"], 4, "{summary}");
+        assert_eq!(summary["indexed"], 3, "{summary}");
+        assert_eq!(summary["alreadyIndexed"], 0, "{summary}");
+        assert_eq!(summary["captioned"], 3, "{summary}");
+        assert_eq!(summary["noText"], 1, "{summary}");
+        assert_eq!(summary["captionFull"], 0, "{summary}");
+        assert_eq!(summary["accelerator"], "cpu", "{summary}");
+        assert_eq!(summary["complete"], true, "{summary}");
+
+        assert_eq!(
+            caption(*sign_photo),
+            "Trip\n\nText in photo: BAKERY · OPEN DAILY"
+        );
+        assert_eq!(
+            home.json(&["photos", "file", "view", &sign_photo.to_string()])["name"],
+            "Sign.png"
+        );
+        let shortened = caption(*long_photo);
+        let shortened = shortened.as_str().unwrap();
+        assert_eq!(shortened, format!("{long}\n\nText in photo: BAKERY…"));
+        assert!(shortened.encode_utf16().count() <= 5000);
+        assert_eq!(caption(*plain_photo), Value::Null);
+        assert_eq!(caption(theirs), Value::Null);
+        assert_eq!(caption(*phone_photo), "Text in photo: BAKERY · OPEN DAILY");
+        let data = remote_ml(&origin, &owner, *phone_photo, phone_key).await;
+        assert_eq!(data["face"]["client"], "io.ente.photos/1.2.3", "{data}");
+        assert_eq!(data["clip"]["client"], "io.ente.photos/1.2.3", "{data}");
+        assert_eq!(
+            data["cliEnhance"],
+            json!({"ocr": {"version": 1, "captioned": true}}),
+            "{data}"
+        );
+        for (file, key, captioned) in [
+            (sign_photo, sign_key, true),
+            (plain_photo, plain_key, false),
+            (long_photo, long_key, true),
+        ] {
+            let data = remote_ml(&origin, &owner, *file, key).await;
+            assert_eq!(
+                data["cliEnhance"]["ocr"],
+                json!({"version": 1, "captioned": captioned}),
+                "{data}"
+            );
+            assert!(
+                data["face"].is_object() && data["clip"].is_object(),
+                "{data}"
+            );
+        }
+
+        // Each photo is read once.
+        let summary = home.json(&index);
+        assert_eq!(summary["alreadyIndexed"], 4, "{summary}");
+        assert_eq!(summary["accelerator"], Value::Null, "{summary}");
+        assert_eq!(summary["captioned"], 0, "{summary}");
+        assert_eq!(
+            caption(*sign_photo),
+            "Trip\n\nText in photo: BAKERY · OPEN DAILY"
+        );
+
+        // A section the user deleted stays deleted.
+        super::export::edit_file(
+            &origin,
+            &owner,
+            *sign_photo,
+            sign_key,
+            3,
+            json!({"caption": "Trip", "editedName": "Sign.png"}),
+        )
+        .await;
+        let summary = home.json(&index);
+        assert_eq!(summary["captioned"], 0, "{summary}");
+        assert_eq!(caption(*sign_photo), "Trip");
+        Ok(())
+    })
+}

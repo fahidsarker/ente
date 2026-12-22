@@ -25,11 +25,12 @@ use crop::{TextCrop, crop_text};
 use detect::{DetectionCandidate, TextDetector};
 use geometry::scale_points;
 use recognize::{Recognition, TextRecognizer};
-use source::{FULL_TEXT_CAP, REGIONS_CAP, SourceImage, load_source};
+use source::{FULL_TEXT_CAP, Input, REGIONS_CAP, SourceImage, load, load_source};
 
 use crate::cv;
 use crate::cv::image::ImageU8;
 use crate::error::{MlError, MlResult};
+use crate::inference::ProviderUsage;
 
 const REGION_MIN_SCORE: f32 = 0.5;
 const MAX_REGIONS: usize = 1000;
@@ -48,6 +49,13 @@ pub struct OcrModelPaths {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectTextRequest {
     pub image_path: String,
+    pub include_all_confidence_scores: bool,
+}
+
+/// Like [`DetectTextRequest`], for an encoded image already in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectTextInBytesRequest<'a> {
+    pub image: &'a [u8],
     pub include_all_confidence_scores: bool,
 }
 
@@ -76,6 +84,10 @@ pub struct TextDetectionResult {
     pub blocks: Vec<TextBlock>,
     pub image_width: u32,
     pub image_height: u32,
+    /// What ran the text detector.
+    pub used_coreml: bool,
+    pub used_webgpu: bool,
+    pub used_cuda: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,20 +199,42 @@ impl OcrEngine {
     }
 
     pub fn detect_text(&self, req: &DetectTextRequest) -> Result<TextDetectionResult, OcrError> {
-        self.run_text_pipeline(req).map(TextPipeline::into_result)
+        self.run_text_pipeline(
+            Input::Path(&req.image_path),
+            req.include_all_confidence_scores,
+        )
+        .map(TextPipeline::into_result)
+    }
+
+    /// Reads the text in an encoded image, decoding it as [`Self::detect_text`]
+    /// decodes a file.
+    pub fn detect_text_in_bytes(
+        &self,
+        req: &DetectTextInBytesRequest<'_>,
+    ) -> Result<TextDetectionResult, OcrError> {
+        self.run_text_pipeline(Input::Bytes(req.image), req.include_all_confidence_scores)
+            .map(TextPipeline::into_result)
     }
 
     pub fn detect_text_debug(
         &self,
         req: &DetectTextRequest,
     ) -> Result<TextDetectionDebug, OcrError> {
-        self.run_text_pipeline(req).map(TextPipeline::into_debug)
+        self.run_text_pipeline(
+            Input::Path(&req.image_path),
+            req.include_all_confidence_scores,
+        )
+        .map(TextPipeline::into_debug)
     }
 
-    fn run_text_pipeline(&self, req: &DetectTextRequest) -> Result<TextPipeline, OcrError> {
+    fn run_text_pipeline(
+        &self,
+        input: Input<'_>,
+        include_all_confidence_scores: bool,
+    ) -> Result<TextPipeline, OcrError> {
         let (classifier, recognizer) = self.text_models()?;
         let started = Instant::now();
-        let mut source = load_source(&req.image_path, FULL_TEXT_CAP)?;
+        let mut source = load(input, FULL_TEXT_CAP)?;
         let detection_started = Instant::now();
         let detection = self.detector.detect(&source.working)?;
         let detection_ms = detection_started.elapsed().as_millis();
@@ -213,7 +247,7 @@ impl OcrEngine {
             &detection.candidates,
             &recognized,
             &source,
-            min_block_confidence(req.include_all_confidence_scores),
+            min_block_confidence(include_all_confidence_scores),
         );
         log::info!(
             "ocr detect_text: {}x{} -> {}x{}, det {} boxes in {detection_ms}ms, rec {} crops in {recognition_ms}ms, cls retries {retries}, kept {}, total {}ms",
@@ -227,6 +261,7 @@ impl OcrEngine {
             started.elapsed().as_millis()
         );
         Ok(TextPipeline {
+            usage: detection.usage,
             image_width: source.decoded_width,
             image_height: source.decoded_height,
             working_width: source.working.width as u32,
@@ -299,6 +334,7 @@ fn min_block_confidence(include_all_confidence_scores: bool) -> f32 {
 }
 
 struct TextPipeline {
+    usage: ProviderUsage,
     image_width: u32,
     image_height: u32,
     working_width: u32,
@@ -314,6 +350,9 @@ impl TextPipeline {
             blocks: self.blocks,
             image_width: self.image_width,
             image_height: self.image_height,
+            used_coreml: self.usage.coreml,
+            used_webgpu: self.usage.webgpu,
+            used_cuda: self.usage.cuda,
         }
     }
 
@@ -328,6 +367,9 @@ impl TextPipeline {
                 blocks: self.blocks,
                 image_width: self.image_width,
                 image_height: self.image_height,
+                used_coreml: self.usage.coreml,
+                used_webgpu: self.usage.webgpu,
+                used_cuda: self.usage.cuda,
             },
             working_width: self.working_width,
             working_height: self.working_height,

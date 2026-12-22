@@ -28,6 +28,8 @@ pub mod motion_photo;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod people;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod public_metadata;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod rewind;
 pub mod share;
 #[cfg(not(target_arch = "wasm32"))]

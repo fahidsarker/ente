@@ -1,5 +1,6 @@
 //! Per-file ML indexing flow, result mapping and error classification.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,15 +11,20 @@ use ente_ml::error::{MlError, MlResult};
 use ente_ml::indexing::{
     self, AnalyzeImageRequest, AnalyzeImageResult, FaceDetectionMode, ImageSource,
 };
+use ente_ml::ocr::{DetectTextInBytesRequest, OcrEngine, OcrError, TextDetectionResult};
 use ente_photos::files;
-use ente_photos::ml_commit::{self, Indexed, IndexedFace, Upload};
-use ente_photos::ml_data::{self, CliEnhance, FACES_MARKER_VERSION, MlData};
+use ente_photos::ml_commit::{self, Indexed, IndexedFace, Markers, Upload};
+use ente_photos::ml_data::{
+    self, CliEnhance, FACES_MARKER_VERSION, MlData, OCR_MARKER_VERSION, OcrMarker,
+};
 use ente_photos::ml_db::FaceDetection as StoredDetection;
 use ente_photos::ml_db::{PET_ML_VERSION, PetBodyRow, PetFaceRow};
 use ente_photos::ml_store::{self, MlStore};
+use ente_photos::public_metadata::{self, Current};
 use serde_json::json;
 
 use crate::batch::{self, RemoteMlData};
+use crate::caption;
 use crate::convert::{
     ConvertError, ConvertTool, JpegConverter, convert_to_jpeg, needs_jpeg_conversion,
 };
@@ -55,6 +61,18 @@ pub struct IndexOptions<'a> {
     /// Look for faces with tiled detection and mark the results; `None`
     /// detects faces as the apps do.
     pub faces: Option<FaceOptions<'a>>,
+    /// Read the text in photos into their captions.
+    pub ocr: Option<OcrOptions<'a>>,
+}
+
+/// How the text in photos goes into their captions.
+#[derive(Clone, Copy, Debug)]
+pub struct OcrOptions<'a> {
+    /// Whose photos may get captions.
+    pub user_id: i64,
+    /// The files' public metadata as last synced, by file ID, which a
+    /// caption is written on top of.
+    pub public_metadata: &'a HashMap<i64, Current>,
 }
 
 /// How faces are looked for beyond the apps' detection.
@@ -79,10 +97,25 @@ pub struct FilePlan {
     pub upgrade_faces: bool,
     /// Faces are looked for with tiled detection and marked.
     pub tiled_faces: bool,
+    /// Read the photo's text into its caption.
+    pub ocr: Option<OcrPlan>,
+}
+
+/// Reading a photo's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OcrPlan {
+    /// An earlier version of the marker says the text went into the
+    /// caption, so a missing section was removed and stays removed.
+    pub previously_captioned: bool,
 }
 
 impl FilePlan {
     pub const fn needs_inference(self) -> bool {
+        self.needs_analysis() || self.ocr.is_some()
+    }
+
+    /// Whether faces, CLIP or pets are computed.
+    pub const fn needs_analysis(self) -> bool {
         self.run_faces || self.run_clip || self.run_pets || self.upgrade_faces
     }
 
@@ -119,6 +152,21 @@ pub struct IndexedStats {
     /// Faces were added to another device's faces; `face_count` counts the
     /// added ones.
     pub upgraded: bool,
+    /// What reading the photo's text did, when it was read.
+    pub ocr: Option<OcrResult>,
+    /// Only the text was read; nothing else was computed.
+    pub ocr_only: bool,
+}
+
+/// What reading a photo's text did to its caption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OcrResult {
+    /// The caption has the text.
+    Captioned,
+    /// The photo has no text worth a caption.
+    NoText,
+    /// The caption has no room for the text.
+    NoRoom,
 }
 
 /// Retryable network or transient server error (never recorded as permanently failed).
@@ -276,12 +324,24 @@ pub fn plan_file(
             && file.owner_id == faces.user_id
             && existing_remote.is_none_or(|remote| !remote.marks_faces_by(faces.detector_id))
     });
+    let ocr_marker = existing_remote.and_then(|remote| remote.cli_enhance().ocr);
+    let ocr = options
+        .ocr
+        .filter(|ocr| {
+            file.owner_id == ocr.user_id
+                && matches!(file.kind, files::Kind::Image | files::Kind::LivePhoto)
+                && ocr_marker.is_none_or(|marker| marker.version < OCR_MARKER_VERSION)
+        })
+        .map(|_| OcrPlan {
+            previously_captioned: ocr_marker.is_some_and(|marker| marker.captioned),
+        });
     Ok(FilePlan {
         run_faces,
         run_clip,
         run_pets,
         upgrade_faces,
         tiled_faces: options.faces.is_some(),
+        ocr,
     })
 }
 
@@ -365,11 +425,12 @@ pub async fn index_file(
         options,
         retry_profile: Some(RetryProfile::Background),
     };
-    analyze_and_commit_with(
+    analyze_read_and_commit(
         &ctx,
         runtime.model_paths().clone(),
         source,
         run_analyze_blocking,
+        text_reader(runtime),
     )
     .await
 }
@@ -400,11 +461,12 @@ pub async fn analyze_and_commit(
         options,
         retry_profile: Some(RetryProfile::Background),
     };
-    analyze_and_commit_with(
+    analyze_read_and_commit(
         &ctx,
         runtime.model_paths().clone(),
         source,
         run_analyze_blocking,
+        text_reader(runtime),
     )
     .await
 }
@@ -431,6 +493,44 @@ async fn run_analyze_blocking(req: AnalyzeImageRequest) -> MlResult<AnalyzeImage
         .map_err(|error| MlError::Runtime(format!("inference task failed: {error}")))?
 }
 
+/// The text read in an image, and the image's bytes back.
+type TextRead = (Vec<u8>, MlResult<TextDetectionResult>);
+
+/// Reads text with `runtime`'s OCR engine, off the async threads.
+fn text_reader(runtime: &Runtime) -> impl FnMut(Vec<u8>) -> TextReading {
+    let engine = runtime.ocr().cloned();
+    move |bytes| Box::pin(read_text_blocking(engine.clone(), bytes))
+}
+
+type TextReading = std::pin::Pin<Box<dyn Future<Output = TextRead> + Send>>;
+
+async fn read_text_blocking(engine: Option<Arc<OcrEngine>>, bytes: Vec<u8>) -> TextRead {
+    let Some(engine) = engine else {
+        let error = MlError::Runtime("the text recognition models are not loaded".to_owned());
+        return (bytes, Err(error));
+    };
+    let read = tokio::task::spawn_blocking(move || {
+        let request = DetectTextInBytesRequest {
+            image: &bytes,
+            include_all_confidence_scores: false,
+        };
+        let result = engine.detect_text_in_bytes(&request);
+        (bytes, result)
+    })
+    .await;
+    match read {
+        Ok((bytes, Ok(result))) => (bytes, Ok(result)),
+        Ok((bytes, Err(OcrError::Ml(error)))) => (bytes, Err(error)),
+        Ok((bytes, Err(error))) => (bytes, Err(MlError::Runtime(error.to_string()))),
+        Err(error) => (
+            Vec::new(),
+            Err(MlError::Runtime(format!(
+                "text recognition task failed: {error}"
+            ))),
+        ),
+    }
+}
+
 struct CommitContext<'a> {
     session: &'a Session,
     store: &'a MlStore,
@@ -441,16 +541,75 @@ struct CommitContext<'a> {
     retry_profile: Option<RetryProfile>,
 }
 
+/// [`analyze_read_and_commit`] for files whose text is not read.
+#[cfg(test)]
 async fn analyze_and_commit_with<F, Fut>(
     ctx: &CommitContext<'_>,
     model_paths: ente_ml::ModelPaths,
     source: Source,
-    mut analyze: F,
+    analyze: F,
 ) -> Outcome
 where
     F: FnMut(AnalyzeImageRequest) -> Fut,
     Fut: Future<Output = MlResult<AnalyzeImageResult>>,
 {
+    analyze_read_and_commit(ctx, model_paths, source, analyze, |_| async {
+        unreachable!("the plan reads no text")
+    })
+    .await
+}
+
+/// Reads the photo's text into its caption when planned, computes the
+/// planned results, and saves them with the markers to the server and the
+/// local store.
+async fn analyze_read_and_commit<F, Fut, R, RFut>(
+    ctx: &CommitContext<'_>,
+    model_paths: ente_ml::ModelPaths,
+    mut source: Source,
+    mut analyze: F,
+    mut read_text: R,
+) -> Outcome
+where
+    F: FnMut(AnalyzeImageRequest) -> Fut,
+    Fut: Future<Output = MlResult<AnalyzeImageResult>>,
+    R: FnMut(Vec<u8>) -> RFut,
+    RFut: Future<Output = TextRead>,
+{
+    let ocr = match ctx.plan.ocr {
+        Some(plan) => match read_into_caption(ctx, plan, &mut source, &mut read_text).await {
+            Ok(read) => Some(read),
+            Err(outcome) => return outcome,
+        },
+        None => None,
+    };
+    let ocr_marker = ocr.map(|read| read.captioned);
+    let ocr_result = ocr.map(|read| read.result);
+    if let (false, Some(read)) = (ctx.plan.needs_analysis(), ocr) {
+        let stored = match commit_ocr_marker(ctx, read.captioned, ctx.existing_remote).await {
+            Ok(refetched) => refetched,
+            Err(outcome) => return outcome,
+        };
+        if let Some(remote) = stored.as_ref().or(ctx.existing_remote)
+            && let Err(error) = store_reused_remote_parts(ctx.store, remote, ctx.plan)
+        {
+            return Outcome::Fatal(error);
+        }
+        return Outcome::Indexed(IndexedStats {
+            file_id: ctx.file.id,
+            face_count: 0,
+            pet_face_count: 0,
+            pet_body_count: 0,
+            uploaded: true,
+            used_coreml: read.used_coreml,
+            used_webgpu: read.used_webgpu,
+            used_cuda: read.used_cuda,
+            flags: 0,
+            upgraded: false,
+            ocr: Some(read.result),
+            ocr_only: true,
+        });
+    }
+
     let result = match analyze_with_fallback(
         ctx.file.id,
         source,
@@ -477,17 +636,23 @@ where
     };
 
     let face_count = if ctx.plan.upgrade_faces {
-        match upgrade_faces(ctx, &result, flags).await {
+        match upgrade_faces(ctx, &result, flags, ocr_marker).await {
             Ok(added) => added,
             Err(outcome) => return outcome,
         }
     } else {
-        if ctx.plan.needs_upload()
-            && let Err(outcome) = commit_new(ctx, &result, flags).await
-        {
-            return outcome;
+        let mut refetched = None;
+        if ctx.plan.needs_upload() {
+            if let Err(outcome) = commit_new(ctx, &result, flags, ocr_marker).await {
+                return outcome;
+            }
+        } else if let Some(captioned) = ocr_marker {
+            match commit_ocr_marker(ctx, captioned, ctx.existing_remote).await {
+                Ok(latest) => refetched = latest,
+                Err(outcome) => return outcome,
+            }
         }
-        if let Some(remote) = ctx.existing_remote
+        if let Some(remote) = refetched.as_ref().or(ctx.existing_remote)
             && let Err(error) = store_reused_remote_parts(ctx.store, remote, ctx.plan)
         {
             return Outcome::Fatal(error);
@@ -509,13 +674,205 @@ where
         face_count,
         pet_face_count,
         pet_body_count,
-        uploaded: ctx.plan.needs_upload(),
+        uploaded: ctx.plan.needs_upload() || ocr_marker.is_some(),
         used_coreml: result.used_coreml,
         used_webgpu: result.used_webgpu,
         used_cuda: result.used_cuda,
         flags,
         upgraded: ctx.plan.upgrade_faces,
+        ocr: ocr_result,
+        ocr_only: false,
     })
+}
+
+/// What reading a photo's text did.
+#[derive(Clone, Copy, Debug)]
+struct OcrRead {
+    result: OcrResult,
+    /// The caption has the text, for the marker.
+    captioned: bool,
+    used_coreml: bool,
+    used_webgpu: bool,
+    used_cuda: bool,
+}
+
+/// Reads the text in `source` and puts it in the photo's caption. When the
+/// image can't be decoded but can be converted, `source` becomes the JPEG
+/// it was converted to.
+async fn read_into_caption<R, RFut>(
+    ctx: &CommitContext<'_>,
+    plan: OcrPlan,
+    source: &mut Source,
+    read_text: &mut R,
+) -> Result<OcrRead, Outcome>
+where
+    R: FnMut(Vec<u8>) -> RFut,
+    RFut: Future<Output = TextRead>,
+{
+    let (bytes, read) = read_text(std::mem::take(&mut source.bytes)).await;
+    source.bytes = bytes;
+    let read = match read {
+        Ok(read) => read,
+        Err(error) => {
+            let convertible = source
+                .extension
+                .as_deref()
+                .filter(|ext| needs_jpeg_conversion(ext))
+                .map(str::to_owned);
+            let Some(ext) = convertible.filter(|_| is_decode_error(&error)) else {
+                return Err(classify_ml_error(error));
+            };
+            let Some(converter) = ctx.options.converter.clone() else {
+                return Err(match ConvertTool::for_current_os() {
+                    Some(tool) => Outcome::Permanent(PermanentFailure::ConversionUnavailable(tool)),
+                    None => classify_ml_error(error),
+                });
+            };
+            let original = std::mem::take(&mut source.bytes);
+            let jpeg = tokio::task::spawn_blocking(move || {
+                convert_to_jpeg(converter.as_ref(), &original, &ext)
+            })
+            .await
+            .map_err(|error| {
+                Outcome::Permanent(PermanentFailure::ConversionFailed(format!(
+                    "conversion task failed: {error}"
+                )))
+            })?
+            .map_err(classify_convert_error)?;
+            // Analysis reads the converted image too.
+            source.extension = Some("jpg".to_owned());
+            let (bytes, read) = read_text(jpeg).await;
+            source.bytes = bytes;
+            read.map_err(classify_ml_error)?
+        }
+    };
+    let text = caption::ocr_text(&read.blocks);
+    let options = ctx.options.ocr.ok_or(Outcome::AlreadyIndexed)?;
+    let mut current = options
+        .public_metadata
+        .get(&ctx.file.id)
+        .cloned()
+        .ok_or(Outcome::Conflict)?;
+    let mut reloaded = false;
+    loop {
+        let composed = caption::compose(
+            current.caption().as_deref(),
+            text.as_deref(),
+            plan.previously_captioned,
+        );
+        let result = match (&text, composed.captioned) {
+            (None, _) => OcrResult::NoText,
+            (Some(_), true) => OcrResult::Captioned,
+            (Some(_), false) => OcrResult::NoRoom,
+        };
+        let done = OcrRead {
+            result,
+            captioned: composed.captioned,
+            used_coreml: read.used_coreml,
+            used_webgpu: read.used_webgpu,
+            used_cuda: read.used_cuda,
+        };
+        let Some(new_caption) = composed.caption else {
+            return Ok(done);
+        };
+        let mut updates = serde_json::Map::new();
+        updates.insert("caption".to_owned(), new_caption.into());
+        let written = with_metadata_retry(ctx.retry_profile, || {
+            public_metadata::update(
+                ctx.session,
+                ctx.file.id,
+                &ctx.file.key,
+                &current,
+                updates.clone(),
+            )
+        })
+        .await;
+        match written {
+            Ok(()) => return Ok(done),
+            // Another device changed the metadata since the last sync: read
+            // it again and write on top of it once, unless another run read
+            // the text meanwhile, as the user may have edited its section
+            // since. The marker is checked after the caption is read, so a
+            // section deleted after that fails the second write's version.
+            Err(public_metadata::Error::Conflict(_)) if !reloaded => {
+                reloaded = true;
+                current = with_metadata_retry(ctx.retry_profile, || {
+                    public_metadata::reload(ctx.session, ctx.file.id, &ctx.file.key, &current)
+                })
+                .await
+                .map_err(classify_metadata_error)?
+                .ok_or(Outcome::Conflict)?;
+                if latest_ocr_marker(ctx)
+                    .await?
+                    .is_some_and(|marker| marker.version >= OCR_MARKER_VERSION)
+                {
+                    return Err(Outcome::Conflict);
+                }
+            }
+            Err(error) => return Err(classify_metadata_error(error)),
+        }
+    }
+}
+
+async fn with_metadata_retry<F, Fut, T>(
+    profile: Option<RetryProfile>,
+    operation: F,
+) -> Result<T, public_metadata::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, public_metadata::Error>>,
+{
+    let retryable = |error: &public_metadata::Error| {
+        error
+            .http()
+            .is_some_and(|http| http.status_code() != Some(401) && is_network_http_error(http))
+    };
+    match profile {
+        Some(profile) => http::retry_if(profile, operation, retryable).await,
+        None => {
+            let mut operation = operation;
+            operation().await
+        }
+    }
+}
+
+/// Records in the file's `mldata` (`remote`) that its text was read. When
+/// another device writes the `mldata` meanwhile, fetches it and tries once
+/// more, returning what it wrote on top of.
+async fn commit_ocr_marker(
+    ctx: &CommitContext<'_>,
+    captioned: bool,
+    remote: Option<&RemoteMlData>,
+) -> Result<Option<RemoteMlData>, Outcome> {
+    let markers = Markers {
+        faces: None,
+        ocr: Some(captioned),
+    };
+    let mut refetched: Option<RemoteMlData> = None;
+    loop {
+        let remote = refetched.as_ref().or(remote);
+        let Some(existing) = remote.and_then(|remote| remote.raw_json.as_deref()) else {
+            return Err(Outcome::Conflict);
+        };
+        let upload = Upload {
+            key: &ctx.file.key,
+            existing: Some(existing),
+            client: ctx.options.client,
+            flags: 0,
+            last_updated_at: remote.and_then(|remote| remote.updated_at),
+        };
+        let committed = with_retry_profile(ctx.retry_profile, || {
+            ml_commit::commit_markers(ctx.session, ctx.file.id, &upload, &markers)
+        })
+        .await;
+        match committed {
+            Ok(()) => return Ok(refetched),
+            Err(ml_commit::Error::Data(ml_data::Error::Conflict(_))) if refetched.is_none() => {
+                refetched = Some(refetch(ctx).await?);
+            }
+            Err(error) => return Err(classify_commit_error(error)),
+        }
+    }
 }
 
 async fn with_retry_profile<F, Fut, T>(
@@ -541,6 +898,7 @@ async fn commit_new(
     ctx: &CommitContext<'_>,
     result: &AnalyzeImageResult,
     flags: i64,
+    ocr_marker: Option<bool>,
 ) -> Result<(), Outcome> {
     let indexed = map_indexed(ctx.file.id, result, ctx.plan.run_faces, ctx.plan.run_clip)
         .map_err(Outcome::Permanent)?;
@@ -556,25 +914,20 @@ async fn commit_new(
             None => Some(0),
         },
     };
-    let marker = ctx
-        .options
-        .faces
-        .filter(|_| ctx.plan.run_faces)
-        .map(|faces| faces.detector_id);
-    let (indexed, upload) = (&indexed, &upload);
+    let markers = Markers {
+        faces: ctx
+            .options
+            .faces
+            .filter(|_| ctx.plan.run_faces)
+            .map(|faces| faces.detector_id),
+        ocr: ocr_marker,
+    };
+    let (indexed, upload, markers) = (&indexed, &upload, &markers);
     with_retry_profile(ctx.retry_profile, || async move {
-        match marker {
-            Some(detector) => {
-                ml_commit::commit_with_faces_marker(
-                    ctx.session,
-                    ctx.store,
-                    indexed,
-                    upload,
-                    detector,
-                )
-                .await
-            }
-            None => ml_commit::commit(ctx.session, ctx.store, indexed, upload).await,
+        if markers.is_empty() {
+            ml_commit::commit(ctx.session, ctx.store, indexed, upload).await
+        } else {
+            ml_commit::commit_marked(ctx.session, ctx.store, indexed, upload, markers).await
         }
     })
     .await
@@ -589,13 +942,14 @@ async fn upgrade_faces(
     ctx: &CommitContext<'_>,
     result: &AnalyzeImageResult,
     flags: i64,
+    ocr_marker: Option<bool>,
 ) -> Result<usize, Outcome> {
     let mut refetched: Option<RemoteMlData> = None;
     loop {
         let Some(remote) = refetched.as_ref().or(ctx.existing_remote) else {
             return Err(Outcome::Conflict);
         };
-        let committed = commit_upgrade(ctx, remote, result, flags).await;
+        let committed = commit_upgrade(ctx, remote, result, flags, ocr_marker).await;
         match committed {
             Err(UpgradeError::Commit(ml_commit::Error::Data(ml_data::Error::Conflict(_))))
                 if refetched.is_none() =>
@@ -605,6 +959,12 @@ async fn upgrade_faces(
                     .map_err(|error| Outcome::Fatal(FatalError::Store(error)))?;
                 // Another run added the faces meanwhile.
                 if !plan.run_faces && !plan.run_clip && !plan.upgrade_faces {
+                    let mut latest = latest;
+                    if let (Some(captioned), Some(_)) = (ocr_marker, plan.ocr) {
+                        latest = commit_ocr_marker(ctx, captioned, Some(&latest))
+                            .await?
+                            .unwrap_or(latest);
+                    }
                     store_reused_remote_parts(ctx.store, &latest, plan).map_err(Outcome::Fatal)?;
                     return Err(Outcome::AlreadyIndexed);
                 }
@@ -616,12 +976,19 @@ async fn upgrade_faces(
             }
             Err(UpgradeError::Commit(error)) => return Err(classify_commit_error(error)),
             Err(UpgradeError::Outcome(outcome @ Outcome::Skipped(_))) => {
-                // Nothing is written; this device keeps the remote faces.
+                // The faces stay as they are, and this device keeps them.
                 let unchanged = FilePlan {
                     upgrade_faces: false,
                     ..ctx.plan
                 };
-                store_reused_remote_parts(ctx.store, remote, unchanged).map_err(Outcome::Fatal)?;
+                // The text read still goes in the marker, or later runs
+                // would read it again.
+                let mut stored = None;
+                if let Some(captioned) = ocr_marker {
+                    stored = commit_ocr_marker(ctx, captioned, Some(remote)).await?;
+                }
+                store_reused_remote_parts(ctx.store, stored.as_ref().unwrap_or(remote), unchanged)
+                    .map_err(Outcome::Fatal)?;
                 return Err(outcome);
             }
             Err(UpgradeError::Outcome(outcome)) => return Err(outcome),
@@ -639,6 +1006,19 @@ enum UpgradeError {
 }
 
 async fn refetch(ctx: &CommitContext<'_>) -> Result<RemoteMlData, Outcome> {
+    fetch_remote(ctx).await?.ok_or(Outcome::Conflict)
+}
+
+/// The OCR marker in the file's latest `mldata`, which a file not indexed
+/// anywhere doesn't have.
+async fn latest_ocr_marker(ctx: &CommitContext<'_>) -> Result<Option<OcrMarker>, Outcome> {
+    Ok(fetch_remote(ctx)
+        .await?
+        .and_then(|remote| remote.cli_enhance().ocr))
+}
+
+/// The file's latest `mldata`, or `None` when it has none.
+async fn fetch_remote(ctx: &CommitContext<'_>) -> Result<Option<RemoteMlData>, Outcome> {
     let mut fetched = batch::fetch_batch(ctx.session, std::slice::from_ref(ctx.file))
         .await
         .map_err(|error| match error {
@@ -650,7 +1030,7 @@ async fn refetch(ctx: &CommitContext<'_>) -> Result<RemoteMlData, Outcome> {
     if fetched.unavailable.contains(&ctx.file.id) {
         return Err(Outcome::Retry(NetworkError::RemoteDataUnavailable));
     }
-    fetched.found.remove(&ctx.file.id).ok_or(Outcome::Conflict)
+    Ok(fetched.found.remove(&ctx.file.id))
 }
 
 async fn commit_upgrade(
@@ -658,6 +1038,7 @@ async fn commit_upgrade(
     remote: &RemoteMlData,
     result: &AnalyzeImageResult,
     flags: i64,
+    ocr_marker: Option<bool>,
 ) -> Result<usize, UpgradeError> {
     let existing = remote
         .parsed
@@ -684,8 +1065,12 @@ async fn commit_upgrade(
         flags,
         last_updated_at: remote.updated_at,
     };
+    let markers = Markers {
+        faces: Some(detector),
+        ocr: ocr_marker,
+    };
     with_retry_profile(ctx.retry_profile, || {
-        ml_commit::commit_added_faces(ctx.session, ctx.store, &indexed, &added, &upload, detector)
+        ml_commit::commit_added_faces(ctx.session, ctx.store, &indexed, &added, &upload, &markers)
     })
     .await
     .map_err(UpgradeError::Commit)?;
@@ -1092,6 +1477,24 @@ fn classify_convert_error(error: ConvertError) -> Outcome {
     }
 }
 
+/// Classifies a [`public_metadata::Error`] from writing a caption into an
+/// indexing [`Outcome`].
+pub fn classify_metadata_error(error: public_metadata::Error) -> Outcome {
+    if matches!(error, public_metadata::Error::Conflict(_)) {
+        return Outcome::Conflict;
+    }
+    let Some(http) = error.http() else {
+        return Outcome::Permanent(PermanentFailure::InvalidResult(error.to_string()));
+    };
+    match http.status_code() {
+        Some(401) => Outcome::Fatal(FatalError::Unauthorized),
+        Some(status) if (400..500).contains(&status) && !is_network_http_error(http) => {
+            Outcome::Permanent(PermanentFailure::UploadRejected { status })
+        }
+        _ => Outcome::Retry(NetworkError::Http(http.to_string())),
+    }
+}
+
 /// Classifies an [`ml_commit::Error`] into an indexing [`Outcome`].
 pub fn classify_commit_error(error: ml_commit::Error) -> Outcome {
     match error {
@@ -1248,6 +1651,7 @@ mod tests {
         assert_eq!(
             upgrade,
             FilePlan {
+                ocr: None,
                 run_faces: false,
                 run_clip: false,
                 run_pets: false,
@@ -1925,6 +2329,7 @@ mod tests {
 
     fn plain_options() -> IndexOptions<'static> {
         IndexOptions {
+            ocr: None,
             client: "io.ente.cli/test",
             pets: false,
             converter: None,
@@ -2170,6 +2575,7 @@ mod tests {
 
         // Without pets: returns AlreadyIndexed and saves remote data locally.
         let opts = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/test",
             pets: false,
             converter: None,
@@ -2190,6 +2596,7 @@ mod tests {
 
         // With pets enabled: runs only pets, writes local pet rows, uploads nothing.
         let opts_pets = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/test",
             pets: true,
             converter: None,
@@ -2200,6 +2607,7 @@ mod tests {
         assert_eq!(
             plan_pets,
             FilePlan {
+                ocr: None,
                 run_faces: false,
                 run_clip: false,
                 run_pets: true,
@@ -2283,6 +2691,7 @@ mod tests {
             .await;
 
         let opts = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: None,
@@ -2292,6 +2701,7 @@ mod tests {
         assert_eq!(
             plan,
             FilePlan {
+                ocr: None,
                 run_faces: false,
                 run_clip: true,
                 run_pets: false,
@@ -2390,6 +2800,7 @@ mod tests {
             .await;
 
         let opts = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: None,
@@ -2399,6 +2810,7 @@ mod tests {
         assert_eq!(
             plan,
             FilePlan {
+                ocr: None,
                 run_faces: true,
                 run_clip: true,
                 run_pets: false,
@@ -2488,6 +2900,7 @@ mod tests {
             missing: false,
         });
         let opts = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: Some(converter),
@@ -2495,6 +2908,7 @@ mod tests {
         };
         let file = candidate(10, "shot.CR2");
         let plan = FilePlan {
+            ocr: None,
             run_faces: true,
             run_clip: true,
             run_pets: false,
@@ -2549,6 +2963,7 @@ mod tests {
             missing: true,
         });
         let opts_missing = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: Some(missing),
@@ -2585,6 +3000,7 @@ mod tests {
             missing: false,
         });
         let opts_jpg = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: Some(jpg_converter),
@@ -2633,6 +3049,7 @@ mod tests {
             .await;
 
         let opts = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: None,
@@ -2644,6 +3061,7 @@ mod tests {
             file: &file,
             existing_remote: None,
             plan: FilePlan {
+                ocr: None,
                 run_faces: true,
                 run_clip: true,
                 run_pets: false,
@@ -2831,6 +3249,7 @@ mod tests {
             .await;
         let file_21 = candidate(21, "partial_face.jpg");
         let opts = IndexOptions {
+            ocr: None,
             client: "io.ente.cli/0.4.10",
             pets: false,
             converter: None,
@@ -2846,6 +3265,7 @@ mod tests {
         assert_eq!(
             plan_21,
             FilePlan {
+                ocr: None,
                 run_faces: false,
                 run_clip: true,
                 run_pets: false,
@@ -2944,6 +3364,7 @@ mod tests {
         assert_eq!(
             plan_22,
             FilePlan {
+                ocr: None,
                 run_faces: true,
                 run_clip: false,
                 run_pets: false,
@@ -2992,5 +3413,867 @@ mod tests {
             .unwrap();
         assert_eq!(clips_22.len(), 1);
         assert_eq!(clips_22[0].embedding, fresh_clip_22);
+    }
+
+    mod ocr {
+        use std::collections::HashMap;
+
+        use ente_core::b64;
+        use ente_core::crypto::blob;
+        use ente_ml::ocr::{Point, TextBlock};
+
+        use super::*;
+
+        fn ocr_options(metadata: &HashMap<i64, Current>) -> IndexOptions<'_> {
+            IndexOptions {
+                ocr: Some(OcrOptions {
+                    user_id: 7,
+                    public_metadata: metadata,
+                }),
+                ..face_options(false, 7)
+            }
+        }
+
+        fn sealed_metadata(fields: &Value, version: i64, key: &Key) -> Value {
+            let encrypted = blob::encrypt_json(fields, key).unwrap();
+            json!({
+                "version": version,
+                "count": fields.as_object().unwrap().len(),
+                "data": b64::encode(&encrypted.encrypted_data),
+                "header": b64::encode(encrypted.decryption_header.as_bytes()),
+            })
+        }
+
+        fn remote_file(id: i64, updated_at: i64, metadata: Value) -> Value {
+            json!({
+                "id": id,
+                "collectionID": 3,
+                "ownerID": 7,
+                "encryptedKey": "",
+                "keyDecryptionNonce": "",
+                "file": {"decryptionHeader": ""},
+                "metadata": {"decryptionHeader": ""},
+                "isDeleted": false,
+                "updationTime": updated_at,
+                "pubMagicMetadata": metadata,
+            })
+        }
+
+        fn synced(file: &IndexableFile, fields: Value, version: i64) -> Current {
+            let remote = remote_file(file.id, 900, sealed_metadata(&fields, version, &file.key));
+            Current::open(&serde_json::from_value(remote).unwrap(), &file.key).unwrap()
+        }
+
+        fn sign() -> TextDetectionResult {
+            let block = |text: &str, y: f32| TextBlock {
+                text: text.to_owned(),
+                confidence: 0.95,
+                points: [
+                    Point { x: 10.0, y },
+                    Point { x: 200.0, y },
+                    Point {
+                        x: 200.0,
+                        y: y + 40.0,
+                    },
+                    Point {
+                        x: 10.0,
+                        y: y + 40.0,
+                    },
+                ],
+                characters: Vec::new(),
+            };
+            TextDetectionResult {
+                blocks: vec![block("OPEN DAILY", 200.0), block("BAKERY", 50.0)],
+                image_width: 1200,
+                image_height: 400,
+                used_coreml: false,
+                used_webgpu: false,
+                used_cuda: true,
+            }
+        }
+
+        fn metadata_fields(request: &[u8], key: &Key) -> (Value, Value) {
+            let body: Value = serde_json::from_slice(request).unwrap();
+            let metadata = body["metadataList"][0]["magicMetadata"].clone();
+            let decrypted = blob::decrypt(
+                &b64::decode(metadata["data"].as_str().unwrap()).unwrap(),
+                &Header::try_from_slice(
+                    &b64::decode(metadata["header"].as_str().unwrap()).unwrap(),
+                )
+                .unwrap(),
+                key,
+            )
+            .unwrap();
+            (metadata, serde_json::from_slice(&decrypted).unwrap())
+        }
+
+        async fn capture(
+            server: &mut Server,
+            method: &str,
+            path: &str,
+            status: usize,
+            hits: usize,
+        ) -> (mockito::Mock, Arc<Mutex<Option<Vec<u8>>>>) {
+            let body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+            let captured = body.clone();
+            let mock = server
+                .mock(method, path)
+                .with_status(status)
+                .with_body_from_request(move |request| {
+                    *captured.lock().unwrap() = Some(request.body().unwrap().clone());
+                    Vec::new()
+                })
+                .expect(hits)
+                .create_async()
+                .await;
+            (mock, body)
+        }
+
+        async fn read_with(
+            session: &Session,
+            store: &MlStore,
+            file: &IndexableFile,
+            remote: Option<&RemoteMlData>,
+            options: &IndexOptions<'_>,
+            text: TextDetectionResult,
+        ) -> Outcome {
+            let ctx = CommitContext {
+                session,
+                store,
+                file,
+                existing_remote: remote,
+                plan: plan_file(store, file, remote, options).unwrap(),
+                options,
+                retry_profile: None,
+            };
+            let id = file.id;
+            analyze_read_and_commit(
+                &ctx,
+                ModelPaths::default(),
+                Source {
+                    bytes: b"img".to_vec(),
+                    extension: Some("jpg".to_owned()),
+                },
+                move |req| async move {
+                    assert!(req.run_faces && req.run_clip, "only new files are analysed");
+                    Ok(sample_analysis(
+                        id,
+                        Some(Vec::new()),
+                        Some(clip_vec()),
+                        false,
+                    ))
+                },
+                move |bytes| {
+                    let text = text.clone();
+                    async move {
+                        assert_eq!(bytes, b"img");
+                        (bytes, Ok(text))
+                    }
+                },
+            )
+            .await
+        }
+
+        /// Answers `hits` fetches of the file's `mldata` with `remote`.
+        async fn mldata_fetch(
+            server: &mut Server,
+            file: &IndexableFile,
+            remote: &RemoteMlData,
+            hits: usize,
+        ) -> mockito::Mock {
+            let raw = remote.raw_json.as_ref().unwrap();
+            let updated_at = remote.updated_at.unwrap();
+            server
+                .mock("POST", "/files/data/fetch")
+                .with_body(
+                    json!({"data": [crate::batch::tests::seal_payload(file.id, &file.key, raw, updated_at)]})
+                        .to_string(),
+                )
+                .expect(hits)
+                .create_async()
+                .await
+        }
+
+        #[tokio::test]
+        async fn a_caption_conflict_after_another_run_read_the_text_writes_nothing() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(46, "sign.jpg");
+            let remote = remote_of(46, phone_json(46, phone_faces(46), json!({})), 5);
+            let metadata = HashMap::from([(46, synced(&file, json!({"caption": "Trip"}), 2))]);
+            // Another run wrote the section and the marker, and the user
+            // has deleted the section since.
+            let marked = remote_of(
+                46,
+                phone_json(
+                    46,
+                    phone_faces(46),
+                    json!({"cliEnhance": {"ocr": {"version": 1, "captioned": true}}}),
+                ),
+                9,
+            );
+            let (caption, _) =
+                capture(&mut server, "PUT", "/files/public-magic-metadata", 409, 1).await;
+            // The caption is read again first, then the marker.
+            let deleted = sealed_metadata(&json!({"caption": "Trip"}), 4, &file.key);
+            let diff = server
+                .mock("GET", "/collections/v2/diff")
+                .match_query(Matcher::Any)
+                .with_body(
+                    json!({"diff": [remote_file(46, 990, deleted)], "hasMore": false}).to_string(),
+                )
+                .expect(1)
+                .create_async()
+                .await;
+            let fetch = mldata_fetch(&mut server, &file, &marked, 1).await;
+            let (put, _) = capture(&mut server, "PUT", "/files/data", 200, 0).await;
+
+            let outcome = read_with(
+                &session,
+                &store,
+                &file,
+                Some(&remote),
+                &ocr_options(&metadata),
+                sign(),
+            )
+            .await;
+
+            assert!(matches!(outcome, Outcome::Conflict), "{outcome:?}");
+            caption.assert_async().await;
+            fetch.assert_async().await;
+            diff.assert_async().await;
+            put.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_caption_conflict_on_a_photo_not_indexed_anywhere_is_read_again() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(48, "sign.jpg");
+            let metadata = HashMap::from([(48, synced(&file, json!({}), 2))]);
+            let stale = server
+                .mock("PUT", "/files/public-magic-metadata")
+                .match_body(Matcher::PartialJson(
+                    json!({"metadataList": [{"id": 48, "magicMetadata": {"version": 2}}]}),
+                ))
+                .with_status(409)
+                .expect(1)
+                .create_async()
+                .await;
+            let edited = sealed_metadata(&json!({"caption": "Edited"}), 3, &file.key);
+            let diff = server
+                .mock("GET", "/collections/v2/diff")
+                .match_query(Matcher::Any)
+                .with_body(
+                    json!({"diff": [remote_file(48, 950, edited)], "hasMore": false}).to_string(),
+                )
+                .expect(1)
+                .create_async()
+                .await;
+            // It has no machine learning data anywhere yet.
+            let none = server
+                .mock("POST", "/files/data/fetch")
+                .with_body(json!({"data": []}).to_string())
+                .expect(1)
+                .create_async()
+                .await;
+            let fresh = server
+                .mock("PUT", "/files/public-magic-metadata")
+                .match_body(Matcher::PartialJson(
+                    json!({"metadataList": [{"id": 48, "magicMetadata": {"version": 3}}]}),
+                ))
+                .expect(1)
+                .create_async()
+                .await;
+            let (put, _) = capture(&mut server, "PUT", "/files/data", 200, 1).await;
+
+            let outcome = read_with(
+                &session,
+                &store,
+                &file,
+                None,
+                &ocr_options(&metadata),
+                sign(),
+            )
+            .await;
+
+            assert!(matches!(outcome, Outcome::Indexed(_)), "{outcome:?}");
+            stale.assert_async().await;
+            diff.assert_async().await;
+            none.assert_async().await;
+            fresh.assert_async().await;
+            put.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_skipped_upgrade_keeps_the_faces_the_marker_was_written_on() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(49, "sign.jpg");
+            let remote = remote_of(49, phone_json(49, phone_faces(49), json!({})), 5);
+            let metadata = HashMap::from([(49, synced(&file, json!({}), 2))]);
+            let options = IndexOptions {
+                ocr: Some(OcrOptions {
+                    user_id: 7,
+                    public_metadata: &metadata,
+                }),
+                ..face_options(true, 7)
+            };
+            let (caption, _) =
+                capture(&mut server, "PUT", "/files/public-magic-metadata", 200, 1).await;
+            let stale = server
+                .mock("PUT", "/files/data")
+                .match_body(Matcher::PartialJson(json!({"lastUpdatedAt": 5})))
+                .with_status(409)
+                .expect(1)
+                .create_async()
+                .await;
+            // Another device left one face meanwhile.
+            let latest = remote_of(
+                49,
+                phone_json(49, json!([phone_faces(49)[0]]), json!({})),
+                8,
+            );
+            let fetch = mldata_fetch(&mut server, &file, &latest, 1).await;
+            let marker = server
+                .mock("PUT", "/files/data")
+                .match_body(Matcher::PartialJson(json!({"lastUpdatedAt": 8})))
+                .expect(1)
+                .create_async()
+                .await;
+            let plan = plan_file(&store, &file, Some(&remote), &options).unwrap();
+            let ctx = CommitContext {
+                session: &session,
+                store: &store,
+                file: &file,
+                existing_remote: Some(&remote),
+                plan,
+                options: &options,
+                retry_profile: None,
+            };
+
+            let outcome = analyze_read_and_commit(
+                &ctx,
+                ModelPaths::default(),
+                Source {
+                    bytes: b"img".to_vec(),
+                    extension: Some("jpg".to_owned()),
+                },
+                |_| async {
+                    let mut result = sample_analysis(
+                        49,
+                        Some(vec![detected(49, [0.4, 0.8, 0.45, 0.9])]),
+                        None,
+                        false,
+                    );
+                    // Another size than the phone's results are for.
+                    result.decoded_image_size = Dimensions {
+                        width: 3000,
+                        height: 4000,
+                    };
+                    Ok(result)
+                },
+                |bytes| async move { (bytes, Ok(sign())) },
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Skipped(Skipped::FaceDimensionsDiffer { .. })
+                ),
+                "{outcome:?}"
+            );
+            caption.assert_async().await;
+            stale.assert_async().await;
+            fetch.assert_async().await;
+            marker.assert_async().await;
+            assert_eq!(
+                store
+                    .db()
+                    .get_faces_for_file_ids(&[49], FACE_ML_VERSION)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        async fn faces_added_meanwhile_still_get_the_ocr_marker() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(47, "sign.jpg");
+            let remote = remote_of(47, phone_json(47, phone_faces(47), json!({})), 5);
+            let metadata = HashMap::from([(47, synced(&file, json!({}), 2))]);
+            let options = IndexOptions {
+                ocr: Some(OcrOptions {
+                    user_id: 7,
+                    public_metadata: &metadata,
+                }),
+                ..face_options(true, 7)
+            };
+            let (caption, _) =
+                capture(&mut server, "PUT", "/files/public-magic-metadata", 200, 1).await;
+            let stale = server
+                .mock("PUT", "/files/data")
+                .match_body(Matcher::PartialJson(json!({"lastUpdatedAt": 5})))
+                .with_status(409)
+                .expect(1)
+                .create_async()
+                .await;
+            // Another run added faces with the same detector meanwhile.
+            let upgraded = remote_of(
+                47,
+                phone_json(
+                    47,
+                    phone_faces(47),
+                    json!({"cliEnhance": {"faces": {"version": 1, "detector": DETECTOR}}}),
+                ),
+                8,
+            );
+            let fetch = mldata_fetch(&mut server, &file, &upgraded, 1).await;
+            let body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+            let captured = body.clone();
+            let marker = server
+                .mock("PUT", "/files/data")
+                .match_body(Matcher::PartialJson(json!({"lastUpdatedAt": 8})))
+                .with_body_from_request(move |request| {
+                    *captured.lock().unwrap() = Some(request.body().unwrap().clone());
+                    Vec::new()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+            let plan = plan_file(&store, &file, Some(&remote), &options).unwrap();
+            assert!(plan.upgrade_faces && plan.ocr.is_some());
+            let ctx = CommitContext {
+                session: &session,
+                store: &store,
+                file: &file,
+                existing_remote: Some(&remote),
+                plan,
+                options: &options,
+                retry_profile: None,
+            };
+
+            let outcome = analyze_read_and_commit(
+                &ctx,
+                ModelPaths::default(),
+                Source {
+                    bytes: b"img".to_vec(),
+                    extension: Some("jpg".to_owned()),
+                },
+                |_| async {
+                    Ok(sample_analysis(
+                        47,
+                        Some(vec![detected(47, [0.4, 0.8, 0.45, 0.9])]),
+                        None,
+                        false,
+                    ))
+                },
+                |bytes| async move { (bytes, Ok(sign())) },
+            )
+            .await;
+
+            assert!(matches!(outcome, Outcome::AlreadyIndexed), "{outcome:?}");
+            caption.assert_async().await;
+            stale.assert_async().await;
+            fetch.assert_async().await;
+            marker.assert_async().await;
+            let data = opened(&body, &file.key);
+            assert_eq!(
+                data["cliEnhance"],
+                json!({
+                    "faces": {"version": 1, "detector": DETECTOR},
+                    "ocr": {"version": 1, "captioned": true},
+                })
+            );
+        }
+
+        #[test]
+        fn text_is_read_only_in_owned_photos_without_the_ocr_marker() {
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let metadata = HashMap::new();
+            let options = ocr_options(&metadata);
+            let marked = |marker: Value| {
+                remote_of(
+                    40,
+                    phone_json(40, phone_faces(40), json!({"cliEnhance": {"ocr": marker}})),
+                    1,
+                )
+            };
+            let plan = |file: &IndexableFile, remote: Option<&RemoteMlData>| {
+                plan_file(&store, file, remote, &options).unwrap()
+            };
+            let photo = candidate(40, "a.jpg");
+            let phone = remote_of(40, phone_json(40, phone_faces(40), json!({})), 1);
+
+            // An indexed photo only needs its text read.
+            let indexed = plan(&photo, Some(&phone));
+            assert_eq!(
+                indexed.ocr,
+                Some(OcrPlan {
+                    previously_captioned: false
+                })
+            );
+            assert!(indexed.needs_inference() && !indexed.needs_analysis());
+            assert!(!indexed.needs_upload());
+            // A new photo gets both.
+            let new = plan(&photo, None);
+            assert!(new.ocr.is_some() && new.run_faces && new.run_clip);
+            let live = IndexableFile {
+                kind: Kind::LivePhoto,
+                ..candidate(40, "a.heic")
+            };
+            assert!(plan(&live, Some(&phone)).ocr.is_some());
+
+            assert_eq!(
+                plan(
+                    &photo,
+                    Some(&marked(json!({"version": 1, "captioned": false})))
+                )
+                .ocr,
+                None
+            );
+            assert_eq!(
+                plan(
+                    &photo,
+                    Some(&marked(json!({"version": 0, "captioned": true})))
+                )
+                .ocr,
+                Some(OcrPlan {
+                    previously_captioned: true
+                })
+            );
+            let video = IndexableFile {
+                kind: Kind::Video,
+                ..candidate(40, "a.mp4")
+            };
+            assert_eq!(plan(&video, Some(&phone)).ocr, None);
+            let shared = IndexableFile {
+                owner_id: 8,
+                ..candidate(40, "a.jpg")
+            };
+            assert_eq!(plan(&shared, Some(&phone)).ocr, None);
+            assert_eq!(
+                plan_file(&store, &photo, Some(&phone), &plain_options())
+                    .unwrap()
+                    .ocr,
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn the_caption_is_written_before_the_marker() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(41, "sign.jpg");
+            let remote = remote_of(41, phone_json(41, phone_faces(41), json!({})), 5);
+            let fields = json!({"caption": "Trip", "editedName": "sign.jpg", "lat": 1.5});
+            let metadata = HashMap::from([(41, synced(&file, fields.clone(), 2))]);
+            let (caption, caption_body) =
+                capture(&mut server, "PUT", "/files/public-magic-metadata", 200, 1).await;
+            let (put, ml_body) = capture(&mut server, "PUT", "/files/data", 200, 1).await;
+
+            let outcome = read_with(
+                &session,
+                &store,
+                &file,
+                Some(&remote),
+                &ocr_options(&metadata),
+                sign(),
+            )
+            .await;
+
+            let Outcome::Indexed(stats) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(stats.ocr, Some(OcrResult::Captioned));
+            assert!(stats.ocr_only && stats.uploaded && !stats.upgraded);
+            // What ran the text detector is reported.
+            assert!(stats.used_cuda && !stats.used_coreml && !stats.used_webgpu);
+            caption.assert_async().await;
+            put.assert_async().await;
+            let (envelope, written) =
+                metadata_fields(&caption_body.lock().unwrap().clone().unwrap(), &file.key);
+            assert_eq!(envelope["version"], 2);
+            assert_eq!(envelope["count"], 3);
+            let mut expected = fields;
+            expected["caption"] = "Trip\n\nText in photo: BAKERY · OPEN DAILY".into();
+            assert_eq!(written, expected);
+            let data = opened(&ml_body, &file.key);
+            assert_eq!(
+                data["cliEnhance"],
+                json!({"ocr": {"version": 1, "captioned": true}})
+            );
+            let before: Value = serde_json::from_slice(remote.raw_json.as_ref().unwrap()).unwrap();
+            assert_eq!(data["face"], before["face"]);
+            assert_eq!(data["clip"], before["clip"]);
+            let sent: Value =
+                serde_json::from_slice(&ml_body.lock().unwrap().clone().unwrap()).unwrap();
+            assert_eq!(sent["lastUpdatedAt"], 5);
+            // The remote faces are kept locally.
+            assert_eq!(
+                store
+                    .db()
+                    .get_faces_for_file_ids(&[41], FACE_ML_VERSION)
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+
+        #[tokio::test]
+        async fn a_new_photo_gets_its_caption_and_the_marker_with_its_results() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(42, "blank.jpg");
+            let metadata = HashMap::from([(42, synced(&file, json!({}), 1))]);
+            let (caption, _) =
+                capture(&mut server, "PUT", "/files/public-magic-metadata", 200, 0).await;
+            let (put, ml_body) = capture(&mut server, "PUT", "/files/data", 200, 1).await;
+            let no_text = TextDetectionResult {
+                blocks: Vec::new(),
+                image_width: 10,
+                image_height: 10,
+                used_coreml: false,
+                used_webgpu: false,
+                used_cuda: false,
+            };
+
+            let outcome = read_with(
+                &session,
+                &store,
+                &file,
+                None,
+                &ocr_options(&metadata),
+                no_text,
+            )
+            .await;
+
+            let Outcome::Indexed(stats) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(stats.ocr, Some(OcrResult::NoText));
+            assert!(!stats.ocr_only);
+            caption.assert_async().await;
+            put.assert_async().await;
+            let data = opened(&ml_body, &file.key);
+            assert_eq!(
+                data["cliEnhance"]["ocr"],
+                json!({"version": 1, "captioned": false})
+            );
+            assert_eq!(data["cliEnhance"]["faces"]["detector"], DETECTOR);
+            assert_eq!(data["face"]["client"], "io.ente.cli/test");
+        }
+
+        #[tokio::test]
+        async fn a_caption_changed_meanwhile_is_read_again_once() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(43, "sign.jpg");
+            let remote = remote_of(43, phone_json(43, phone_faces(43), json!({})), 5);
+            let metadata = HashMap::from([(43, synced(&file, json!({"caption": "Trip"}), 2))]);
+            let unmarked = mldata_fetch(&mut server, &file, &remote, 1).await;
+            let stale = server
+                .mock("PUT", "/files/public-magic-metadata")
+                .match_body(Matcher::PartialJson(
+                    json!({"metadataList": [{"id": 43, "magicMetadata": {"version": 2}}]}),
+                ))
+                .with_status(409)
+                .expect(1)
+                .create_async()
+                .await;
+            let edited = sealed_metadata(&json!({"caption": "Edited", "lat": 2.0}), 3, &file.key);
+            let diff = server
+                .mock("GET", "/collections/v2/diff")
+                .match_query(Matcher::AllOf(vec![
+                    Matcher::UrlEncoded("collectionID".into(), "3".into()),
+                    Matcher::UrlEncoded("sinceTime".into(), "900".into()),
+                ]))
+                .with_body(
+                    json!({"diff": [remote_file(43, 950, edited)], "hasMore": false}).to_string(),
+                )
+                .expect(1)
+                .create_async()
+                .await;
+            let body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+            let captured = body.clone();
+            let fresh = server
+                .mock("PUT", "/files/public-magic-metadata")
+                .match_body(Matcher::PartialJson(
+                    json!({"metadataList": [{"id": 43, "magicMetadata": {"version": 3}}]}),
+                ))
+                .with_body_from_request(move |request| {
+                    *captured.lock().unwrap() = Some(request.body().unwrap().clone());
+                    Vec::new()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+            let (put, _) = capture(&mut server, "PUT", "/files/data", 200, 1).await;
+
+            let outcome = read_with(
+                &session,
+                &store,
+                &file,
+                Some(&remote),
+                &ocr_options(&metadata),
+                sign(),
+            )
+            .await;
+
+            assert!(matches!(outcome, Outcome::Indexed(_)), "{outcome:?}");
+            stale.assert_async().await;
+            unmarked.assert_async().await;
+            diff.assert_async().await;
+            fresh.assert_async().await;
+            put.assert_async().await;
+            let (_, written) = metadata_fields(&body.lock().unwrap().clone().unwrap(), &file.key);
+            assert_eq!(
+                written,
+                json!({"caption": "Edited\n\nText in photo: BAKERY · OPEN DAILY", "lat": 2.0})
+            );
+        }
+
+        #[tokio::test]
+        async fn a_second_caption_conflict_leaves_the_file_for_the_next_run() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(44, "sign.jpg");
+            let remote = remote_of(44, phone_json(44, phone_faces(44), json!({})), 5);
+            let metadata = HashMap::from([(44, synced(&file, json!({}), 2))]);
+            let _unmarked = mldata_fetch(&mut server, &file, &remote, 1).await;
+            let (conflicts, _) =
+                capture(&mut server, "PUT", "/files/public-magic-metadata", 409, 2).await;
+            let edited = sealed_metadata(&json!({"caption": "x"}), 3, &file.key);
+            let _diff = server
+                .mock("GET", "/collections/v2/diff")
+                .match_query(Matcher::Any)
+                .with_body(
+                    json!({"diff": [remote_file(44, 950, edited)], "hasMore": false}).to_string(),
+                )
+                .create_async()
+                .await;
+            let (put, _) = capture(&mut server, "PUT", "/files/data", 200, 0).await;
+
+            let outcome = read_with(
+                &session,
+                &store,
+                &file,
+                Some(&remote),
+                &ocr_options(&metadata),
+                sign(),
+            )
+            .await;
+
+            assert!(matches!(outcome, Outcome::Conflict), "{outcome:?}");
+            conflicts.assert_async().await;
+            // Without the marker, the next run reads the text again.
+            put.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_marker_conflict_is_retried_once_on_the_latest_mldata() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            let dir = TempDir::new().unwrap();
+            let store = MlStore::open(dir.path().join("ml.db")).unwrap();
+            let file = candidate(45, "blank.jpg");
+            let remote = remote_of(45, phone_json(45, phone_faces(45), json!({})), 5);
+            let metadata = HashMap::from([(45, synced(&file, json!({}), 2))]);
+            let stale = server
+                .mock("PUT", "/files/data")
+                .match_body(Matcher::PartialJson(json!({"lastUpdatedAt": 5})))
+                .with_status(409)
+                .expect(1)
+                .create_async()
+                .await;
+            // Another device left one face meanwhile.
+            let latest = phone_json(45, json!([phone_faces(45)[0]]), json!({"futureKey": 1}));
+            let fetch = server
+                .mock("POST", "/files/data/fetch")
+                .with_body(
+                    json!({"data": [crate::batch::tests::seal_payload(45, &file.key, &latest, 8)]})
+                        .to_string(),
+                )
+                .expect(1)
+                .create_async()
+                .await;
+            let body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+            let captured = body.clone();
+            let fresh = server
+                .mock("PUT", "/files/data")
+                .match_body(Matcher::PartialJson(json!({"lastUpdatedAt": 8})))
+                .with_body_from_request(move |request| {
+                    *captured.lock().unwrap() = Some(request.body().unwrap().clone());
+                    Vec::new()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+            let no_text = TextDetectionResult {
+                blocks: Vec::new(),
+                image_width: 10,
+                image_height: 10,
+                used_coreml: false,
+                used_webgpu: false,
+                used_cuda: false,
+            };
+
+            let outcome = read_with(
+                &session,
+                &store,
+                &file,
+                Some(&remote),
+                &ocr_options(&metadata),
+                no_text,
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Indexed(IndexedStats {
+                        ocr: Some(OcrResult::NoText),
+                        ..
+                    })
+                ),
+                "{outcome:?}"
+            );
+            stale.assert_async().await;
+            fetch.assert_async().await;
+            fresh.assert_async().await;
+            let data = opened(&body, &file.key);
+            assert_eq!(data["futureKey"], 1);
+            assert_eq!(data["face"]["faces"].as_array().unwrap().len(), 1);
+            assert_eq!(data["cliEnhance"]["ocr"]["captioned"], false);
+            // The local store has what the marker was written on top of.
+            assert_eq!(
+                store
+                    .db()
+                    .get_faces_for_file_ids(&[45], FACE_ML_VERSION)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
     }
 }

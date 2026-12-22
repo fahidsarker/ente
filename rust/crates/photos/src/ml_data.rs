@@ -108,6 +108,8 @@ pub struct MlData {
 pub const CLI_ENHANCE: &str = "cliEnhance";
 /// Version of the `cliEnhance.faces` marker.
 pub const FACES_MARKER_VERSION: i64 = 1;
+/// Version of the `cliEnhance.ocr` marker.
+pub const OCR_MARKER_VERSION: i64 = 1;
 
 /// The markers in a file's `cliEnhance`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -115,6 +117,15 @@ pub struct CliEnhance {
     /// Faces were looked for with the CLI's detection, adding to any faces
     /// found before.
     pub faces: Option<FacesMarker>,
+    /// The CLI read the text in the photo.
+    pub ocr: Option<OcrMarker>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OcrMarker {
+    pub version: i64,
+    /// The text went into the caption.
+    pub captioned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,7 +180,13 @@ impl CliEnhance {
                 detector: faces.get("detector")?.as_str()?.to_owned(),
             })
         });
-        Self { faces }
+        let ocr = markers.get("ocr").and_then(|ocr| {
+            Some(OcrMarker {
+                version: ocr.get("version")?.as_i64()?,
+                captioned: ocr.get("captioned")?.as_bool()?,
+            })
+        });
+        Self { faces, ocr }
     }
 }
 
@@ -869,7 +886,18 @@ pub(crate) mod tests {
                 faces: Some(FacesMarker {
                     version: 1,
                     detector: "tiled-v1".into()
-                })
+                }),
+                ocr: None,
+            }
+        );
+        assert_eq!(
+            read(r#"{"cliEnhance":{"ocr":{"version":2,"captioned":false,"lang":"en"}}}"#),
+            CliEnhance {
+                faces: None,
+                ocr: Some(OcrMarker {
+                    version: 2,
+                    captioned: false
+                }),
             }
         );
         for json in [
@@ -878,6 +906,8 @@ pub(crate) mod tests {
             r#"{"cliEnhance":[]}"#,
             r#"{"cliEnhance":{"faces":{"version":"1","detector":"tiled-v1"}}}"#,
             r#"{"cliEnhance":{"faces":{"version":1}}}"#,
+            r#"{"cliEnhance":{"ocr":{"version":1,"captioned":"yes"}}}"#,
+            r#"{"cliEnhance":{"ocr":{"captioned":true}}}"#,
             "not json",
         ] {
             assert_eq!(read(json), CliEnhance::default(), "{json}");

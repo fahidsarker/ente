@@ -5,7 +5,7 @@ use ente_image::BoundedDecodeOptions;
 use super::OcrError;
 use crate::cv;
 use crate::cv::image::ImageU8;
-use crate::decode::decode_image;
+use crate::decode::{decode_image, decode_image_bytes};
 use crate::error::{MlError, MlResult};
 use crate::indexing::ImageSource;
 
@@ -56,18 +56,31 @@ pub(crate) struct SourceImage {
     pub(crate) working: ImageU8,
 }
 
+/// An encoded image to read text from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Input<'a> {
+    Path(&'a str),
+    Bytes(&'a [u8]),
+}
+
 pub(crate) fn load_source(image_path: &str, cap: WorkingSizeCap) -> Result<SourceImage, OcrError> {
-    if !Path::new(image_path).is_file() {
-        return Err(OcrError::ImageNotFound(image_path.to_string()));
-    }
-    let decoded = decode_image(
-        &ImageSource::Path(image_path.to_string()),
-        BoundedDecodeOptions {
-            max_side: cap.max_side,
-            ..BoundedDecodeOptions::default()
-        },
-        "ocr",
-    )?;
+    load(Input::Path(image_path), cap)
+}
+
+pub(crate) fn load(input: Input<'_>, cap: WorkingSizeCap) -> Result<SourceImage, OcrError> {
+    let options = BoundedDecodeOptions {
+        max_side: cap.max_side,
+        ..BoundedDecodeOptions::default()
+    };
+    let decoded = match input {
+        Input::Path(image_path) => {
+            if !Path::new(image_path).is_file() {
+                return Err(OcrError::ImageNotFound(image_path.to_string()));
+            }
+            decode_image(&ImageSource::Path(image_path.to_string()), options, "ocr")?
+        }
+        Input::Bytes(bytes) => decode_image_bytes(bytes, options, "ocr")?,
+    };
     let original = decoded.original_dimensions;
     let (width, height) = (
         decoded.image.dimensions.width,
@@ -167,6 +180,19 @@ mod tests {
         assert_eq!((source.decoded_width, source.decoded_height), (4000, 4001));
         let pixels = source.working.width as u64 * source.working.height as u64;
         assert!(pixels <= 12_000_000, "{pixels}");
+    }
+
+    #[test]
+    fn bytes_are_capped_like_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_png(dir.path(), "wide.png", 5000, 1000);
+        let bytes = std::fs::read(&path).unwrap();
+
+        let source = load(Input::Bytes(&bytes), FULL_TEXT_CAP).unwrap();
+
+        assert_eq!((source.decoded_width, source.decoded_height), (5000, 1000));
+        assert_eq!((source.working.width, source.working.height), (4096, 819));
+        assert!(load(Input::Bytes(b"not an image"), FULL_TEXT_CAP).is_err());
     }
 
     #[test]

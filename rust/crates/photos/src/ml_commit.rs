@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
 
-use crate::ml_data::{self, CLI_ENHANCE, FACES_MARKER_VERSION, MlData};
+use crate::ml_data::{self, CLI_ENHANCE, FACES_MARKER_VERSION, MlData, OCR_MARKER_VERSION};
 use crate::ml_db::{CLIP_ML_VERSION, FACE_ML_VERSION};
 use crate::ml_store::{self, MlStore};
 
@@ -72,34 +72,82 @@ pub async fn commit(
     put_and_store(session, store, indexed, upload, json).await
 }
 
-/// Like [`commit`], and also records in `cliEnhance.faces` that `detector`
-/// found the faces.
-pub async fn commit_with_faces_marker(
+/// What the CLI records in `cliEnhance` with a write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Markers<'a> {
+    /// The detector that looked for the file's faces.
+    pub faces: Option<&'a str>,
+    /// The CLI read the text in the photo, and whether the text went into
+    /// the caption.
+    pub ocr: Option<bool>,
+}
+
+impl<'a> Markers<'a> {
+    /// Marks the faces as looked for by `detector`.
+    pub const fn faces_by(detector: &'a str) -> Self {
+        Self {
+            faces: Some(detector),
+            ocr: None,
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.faces.is_none() && self.ocr.is_none()
+    }
+
+    /// Sets these markers in `json`, keeping every other key.
+    pub fn apply(&self, json: &[u8]) -> Result<Vec<u8>> {
+        let mut json = json.to_vec();
+        if let Some(detector) = self.faces {
+            json = with_faces_marker(&json, detector)?;
+        }
+        if let Some(captioned) = self.ocr {
+            json = with_ocr_marker(&json, captioned)?;
+        }
+        Ok(json)
+    }
+}
+
+/// Like [`commit`], and also records `markers`.
+pub async fn commit_marked(
     session: &Session,
     store: &MlStore,
     indexed: &Indexed,
     upload: &Upload<'_>,
-    detector: &str,
+    markers: &Markers<'_>,
 ) -> Result<()> {
-    let mut json = indexed.remote_json(upload)?;
-    json = with_faces_marker(&json, detector)?;
+    let json = markers.apply(&indexed.remote_json(upload)?)?;
     put_and_store(session, store, indexed, upload, json).await
 }
 
+/// Records `markers` in the existing `mldata` of file `file_id`
+/// (`upload.existing`), changing nothing else.
+pub async fn commit_markers(
+    session: &Session,
+    file_id: i64,
+    upload: &Upload<'_>,
+    markers: &Markers<'_>,
+) -> Result<()> {
+    let existing = upload.existing.ok_or(Error::Missing(FACE))?;
+    let json = markers.apply(existing)?;
+    ml_data::put(session, file_id, upload.key, &json, upload.last_updated_at).await?;
+    Ok(())
+}
+
 /// Adds `added` to the faces in the existing `mldata` (`upload.existing`),
-/// leaving every face already there as it was, and records in
-/// `cliEnhance.faces` that `detector` looked for faces. The "no face" entry
-/// goes when faces are added. A CLIP result in `indexed` is written as
-/// [`commit`] does; its faces are ignored. Returns the faces stored.
+/// leaving every face already there as it was, and records `markers`. The
+/// "no face" entry goes when faces are added. A CLIP result in `indexed` is
+/// written as [`commit`] does; its faces are ignored. Returns the faces
+/// stored.
 pub async fn commit_added_faces(
     session: &Session,
     store: &MlStore,
     indexed: &Indexed,
     added: &[IndexedFace],
     upload: &Upload<'_>,
-    detector: &str,
+    markers: &Markers<'_>,
 ) -> Result<usize> {
-    let json = added_faces_json(indexed, added, upload, detector)?;
+    let json = added_faces_json(indexed, added, upload, markers)?;
     let data = read_back(indexed.file_id, &json, true, indexed.clip.is_some())?;
     ml_data::put(
         session,
@@ -119,7 +167,7 @@ pub fn added_faces_json(
     indexed: &Indexed,
     added: &[IndexedFace],
     upload: &Upload<'_>,
-    detector: &str,
+    markers: &Markers<'_>,
 ) -> Result<Vec<u8>> {
     let existing = upload.existing.ok_or(Error::Missing(FACE))?;
     let mut data: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(existing)?;
@@ -153,7 +201,7 @@ pub fn added_faces_json(
     if ml_data::part_has_too_many_values(&json, FACE) {
         return Err(Error::TooManyValues(FACE));
     }
-    with_faces_marker(&json, detector)
+    markers.apply(&json)
 }
 
 /// Whether a stored face is the entry the apps write for a file without
@@ -178,6 +226,16 @@ pub fn with_faces_marker(json: &[u8], detector: &str) -> Result<Vec<u8>> {
         json,
         "faces",
         json!({"version": FACES_MARKER_VERSION, "detector": detector}),
+    )
+}
+
+/// Sets `cliEnhance.ocr`, keeping every other key, `cliEnhance` sub-keys
+/// included.
+pub fn with_ocr_marker(json: &[u8], captioned: bool) -> Result<Vec<u8>> {
+    with_marker(
+        json,
+        "ocr",
+        json!({"version": OCR_MARKER_VERSION, "captioned": captioned}),
     )
 }
 
@@ -818,7 +876,7 @@ mod tests {
             &indexed(None, None),
             &[added("7_new_a", 0.8), added("7_new_b", 0.9)],
             &upload,
-            "tiled-v1",
+            &Markers::faces_by("tiled-v1"),
         )
         .unwrap();
 
@@ -856,7 +914,13 @@ mod tests {
         let existing = phone_data(&format!("[{NO_FACE}]"), "");
         let upload = upload(&key, Some(existing.as_bytes()));
 
-        let none_found = added_faces_json(&indexed(None, None), &[], &upload, "tiled-v1").unwrap();
+        let none_found = added_faces_json(
+            &indexed(None, None),
+            &[],
+            &upload,
+            &Markers::faces_by("tiled-v1"),
+        )
+        .unwrap();
         let text = String::from_utf8(none_found).unwrap();
         assert!(text.contains(NO_FACE), "{text}");
         let written: Value = serde_json::from_str(&text).unwrap();
@@ -866,7 +930,7 @@ mod tests {
             &indexed(None, None),
             &[added("7_new", 0.5)],
             &upload,
-            "tiled-v1",
+            &Markers::faces_by("tiled-v1"),
         )
         .unwrap();
         let written: Value = serde_json::from_slice(&found).unwrap();
@@ -879,7 +943,12 @@ mod tests {
     fn adding_faces_needs_existing_faces_and_writes_a_new_clip_part() {
         let key = Key::generate();
         assert!(matches!(
-            added_faces_json(&indexed(None, None), &[], &upload(&key, None), "tiled-v1"),
+            added_faces_json(
+                &indexed(None, None),
+                &[],
+                &upload(&key, None),
+                &Markers::faces_by("tiled-v1")
+            ),
             Err(Error::Missing("face"))
         ));
         let faces_only = format!(
@@ -889,7 +958,7 @@ mod tests {
             &indexed(None, Some(clip())),
             &[],
             &upload(&key, Some(faces_only.as_bytes())),
-            "tiled-v1",
+            &Markers::faces_by("tiled-v1"),
         )
         .unwrap();
         let written: Value = serde_json::from_slice(&json).unwrap();
@@ -929,10 +998,23 @@ mod tests {
             .collect();
 
         assert!(matches!(
-            added_faces_json(&indexed(None, None), &more, &upload, "custom:0123456789ab"),
+            added_faces_json(
+                &indexed(None, None),
+                &more,
+                &upload,
+                &Markers::faces_by("custom:0123456789ab")
+            ),
             Err(Error::TooManyValues("face"))
         ));
-        assert!(added_faces_json(&indexed(None, None), &more[..10], &upload, "tiled-v1").is_ok());
+        assert!(
+            added_faces_json(
+                &indexed(None, None),
+                &more[..10],
+                &upload,
+                &Markers::faces_by("tiled-v1")
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -954,7 +1036,10 @@ mod tests {
             &indexed(None, None),
             &[added("7_new", 0.8)],
             &upload,
-            "tiled-v1",
+            &Markers {
+                faces: Some("tiled-v1"),
+                ocr: Some(true),
+            },
         )
         .await
         .unwrap();
@@ -966,22 +1051,31 @@ mod tests {
         let uploaded = uploaded(&body).open_json(&key).unwrap();
         let (faces, _) = stored(&store);
         assert_eq!(Some(faces), MlData::from_json(7, &uploaded).unwrap().faces);
+        let markers = ml_data::CliEnhance::from_json(&uploaded);
+        assert_eq!(markers.faces.unwrap().detector, "tiled-v1");
+        assert_eq!(
+            markers.ocr,
+            Some(ml_data::OcrMarker {
+                version: 1,
+                captioned: true
+            })
+        );
     }
 
     #[tokio::test]
-    async fn commit_with_faces_marker_marks_a_new_result() {
+    async fn commit_marked_marks_a_new_result() {
         let mut server = Server::new_async().await;
         let session = session(server.url());
         let (_directory, store) = temporary_store();
         let key = Key::generate();
         let (put, body) = mock_put(&mut server, 7, 1).await;
 
-        commit_with_faces_marker(
+        commit_marked(
             &session,
             &store,
             &indexed(Some(vec![face("7_a")]), Some(clip())),
             &upload(&key, None),
-            "custom:0123456789ab",
+            &Markers::faces_by("custom:0123456789ab"),
         )
         .await
         .unwrap();
@@ -996,6 +1090,71 @@ mod tests {
             "custom:0123456789ab"
         );
         assert_eq!(stored(&store).0.len(), 1);
+    }
+
+    #[test]
+    fn the_ocr_marker_is_set_next_to_the_faces_marker() {
+        let existing = phone_data(
+            PHONE_FACES,
+            r#","cliEnhance":{"faces":{"version":1,"detector":"tiled-v1"},"future":1}"#,
+        );
+
+        let json = with_ocr_marker(existing.as_bytes(), false).unwrap();
+
+        let text = String::from_utf8(json).unwrap();
+        assert!(text.contains(PHONE_FACES), "{text}");
+        let written: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            written["cliEnhance"],
+            json!({
+                "faces": {"version": 1, "detector": "tiled-v1"},
+                "future": 1,
+                "ocr": {"version": 1, "captioned": false},
+            })
+        );
+        assert!(Markers::default().is_empty());
+        assert_eq!(
+            Markers::default().apply(existing.as_bytes()).unwrap(),
+            existing.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_markers_changes_only_the_markers() {
+        let mut server = Server::new_async().await;
+        let session = session(server.url());
+        let key = Key::generate();
+        let (put, body) = mock_put(&mut server, 7, 1).await;
+        let existing = phone_data(PHONE_FACES, r#","futureKey":{"kept":true}"#);
+        let marked = Upload {
+            last_updated_at: Some(42),
+            ..upload(&key, Some(existing.as_bytes()))
+        };
+
+        commit_markers(
+            &session,
+            7,
+            &marked,
+            &Markers {
+                faces: None,
+                ocr: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+
+        put.assert_async().await;
+        let sent: Value = serde_json::from_slice(&body.lock().unwrap()).unwrap();
+        assert_eq!(sent["lastUpdatedAt"], 42);
+        let mut expected: Value = serde_json::from_str(&existing).unwrap();
+        expected["cliEnhance"] = json!({"ocr": {"version": 1, "captioned": true}});
+        let uploaded: Value =
+            serde_json::from_slice(&uploaded(&body).open_json(&key).unwrap()).unwrap();
+        assert_eq!(uploaded, expected);
+        assert!(matches!(
+            commit_markers(&session, 7, &upload(&key, None), &Markers::default()).await,
+            Err(Error::Missing("face"))
+        ));
     }
 
     #[tokio::test]

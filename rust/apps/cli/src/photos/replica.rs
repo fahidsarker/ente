@@ -5,6 +5,7 @@ use ente_core::{Session, b64, crypto::Key};
 use ente_photos::{
     collections::{self, Collection, RemoteCollection},
     files::{self, File, RemoteFile},
+    public_metadata,
     source::Documents,
     sync::{self, Metadata},
 };
@@ -448,6 +449,34 @@ impl<'a> Replica<'a> {
         rows.into_iter()
             .map(|(id, key)| Ok((id, Key::try_from_slice(&b64::decode(&key)?)?)))
             .collect()
+    }
+
+    /// The public metadata of the files with these IDs that could be read,
+    /// from their newest record.
+    pub fn public_metadata(
+        &self,
+        ids: &HashSet<i64>,
+    ) -> Result<HashMap<i64, public_metadata::Current>> {
+        let ids = serde_json::to_string(ids)?;
+        let records: Vec<FileRecord> = self.db.read(|db| {
+            let mut statement = db.prepare(
+                "SELECT record FROM photos_files f WHERE id IN (SELECT value FROM json_each(?1))
+                 AND NOT EXISTS (SELECT 1 FROM photos_files newer WHERE newer.id=f.id AND (newer.updated_at>f.updated_at OR (newer.updated_at=f.updated_at AND newer.collection_id<f.collection_id)))",
+            )?;
+            Ok(statement
+                .query_map([&ids], |row| read_json(row, 0))?
+                .collect::<SqliteResult<_>>()?)
+        })?;
+        Ok(records
+            .into_iter()
+            .filter_map(|record| {
+                let documents = record.documents.as_ref()?;
+                let current =
+                    public_metadata::Current::read(&record.remote, documents.public.as_deref())
+                        .ok()?;
+                Some((record.remote.id, current))
+            })
+            .collect())
     }
 
     pub fn files_synced_to(&self, id: i64) -> core_db::Result<Option<i64>> {

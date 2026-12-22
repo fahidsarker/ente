@@ -319,6 +319,12 @@ pub struct MlIndexView {
     pub faces_added: usize,
     /// Files `--override` left as they were.
     pub not_upgraded: usize,
+    /// Photos `--ocr` added their text to the caption of.
+    pub captioned: usize,
+    /// Photos `--ocr` found no text in.
+    pub no_text: usize,
+    /// Photos whose caption had no room for their text.
+    pub caption_full: usize,
     pub accelerator: Option<&'static str>,
     /// Selected files dealt with so far, however they ended.
     #[serde(skip)]
@@ -1132,6 +1138,27 @@ pub fn ml_index_summary(out: &mut impl Write, view: &MlIndexView) -> Result<()> 
             out,
             "Left {} as they were: their face results are for another image size.",
             files(view.not_upgraded)
+        )?;
+    }
+    if view.captioned > 0 {
+        writeln!(
+            out,
+            "Added the text in {} to their captions.",
+            count(view.captioned, "photo", "photos")
+        )?;
+    }
+    if view.no_text > 0 {
+        writeln!(
+            out,
+            "Found no text in {}.",
+            count(view.no_text, "photo", "photos")
+        )?;
+    }
+    if view.caption_full > 0 {
+        writeln!(
+            out,
+            "Left the caption of {} as it was: it has no room for their text.",
+            count(view.caption_full, "photo", "photos")
         )?;
     }
     writeln!(out, "Already indexed: {}.", files(view.already_indexed))?;

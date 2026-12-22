@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ente_assets::download::{CancellationToken, Error as DownloadError};
@@ -8,6 +9,7 @@ use ente_assets::{Asset, AssetDownloadProgress, AssetFile, AssetStore};
 use ente_ml::ModelPaths;
 use ente_ml::assets::{self as ml_assets, ModelFormat};
 use ente_ml::indexing;
+use ente_ml::ocr::{self, OcrEngine};
 use flate2::read::GzDecoder;
 use tar::Archive;
 
@@ -339,6 +341,8 @@ pub enum Error {
     },
     #[error("CUDA could not start: {0}")]
     CudaStart(String),
+    #[error("cannot load the text recognition models: {0}")]
+    Ocr(String),
     #[error("the face detector {} has the wrong format: {error}", .path.display())]
     FaceDetectorFormat {
         path: PathBuf,
@@ -353,6 +357,8 @@ pub struct Selection {
     pub faces: bool,
     pub clip: bool,
     pub pets: bool,
+    /// The text recognition (OCR) models.
+    pub ocr: bool,
 }
 
 impl Selection {
@@ -361,11 +367,26 @@ impl Selection {
             faces: true,
             clip: true,
             pets,
+            ocr: false,
         }
     }
 
+    /// Also selects the text recognition models when `ocr`.
+    pub const fn with_ocr(self, ocr: bool) -> Self {
+        Self { ocr, ..self }
+    }
+
     pub const fn is_empty(self) -> bool {
-        !self.faces && !self.clip && !self.pets
+        !self.faces && !self.clip && !self.pets && !self.ocr
+    }
+
+    fn assets(self) -> Vec<Asset> {
+        let mut assets =
+            ml_assets::indexing_assets(self.faces, self.clip, self.pets, ModelFormat::Onnx);
+        if self.ocr {
+            assets.extend(ocr::assets::model_assets());
+        }
+        assets
     }
 }
 
@@ -374,6 +395,7 @@ pub struct Runtime {
     selection: Selection,
     execution: Execution,
     face_detector: FaceDetector,
+    ocr: Option<Arc<OcrEngine>>,
     ort_library_path: PathBuf,
     _lease: RuntimeLease,
 }
@@ -399,6 +421,12 @@ impl Runtime {
         &self.face_detector
     }
 
+    /// The text recognition engine, when the selection has OCR. It runs
+    /// where the other models run.
+    pub fn ocr(&self) -> Option<&Arc<OcrEngine>> {
+        self.ocr.as_ref()
+    }
+
     pub fn ort_library_path(&self) -> &Path {
         &self.ort_library_path
     }
@@ -410,6 +438,9 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        if let Some(engine) = &self.ocr {
+            engine.unload_models();
+        }
         indexing::release_ml_runtime();
     }
 }
@@ -483,13 +514,10 @@ pub fn is_indexing_downloaded(assets_root: &Path, selection: Selection) -> Resul
     if !is_ort_downloaded(&store, spec, &ort_asset) {
         return Ok(false);
     }
-    let models = ml_assets::indexing_assets(
-        selection.faces,
-        selection.clip,
-        selection.pets,
-        ModelFormat::Onnx,
-    );
-    Ok(models.iter().all(|asset| store.is_downloaded(asset)))
+    Ok(selection
+        .assets()
+        .iter()
+        .all(|asset| store.is_downloaded(asset)))
 }
 
 pub fn is_clip_text_downloaded(assets_root: &Path) -> Result<bool> {
@@ -550,12 +578,7 @@ pub async fn prepare_with(
     repair_incomplete_zip_ort(&store, spec, &ort_asset);
 
     let mut assets = vec![ort_asset];
-    assets.extend(ml_assets::indexing_assets(
-        selection.faces,
-        selection.clip,
-        selection.pets,
-        ModelFormat::Onnx,
-    ));
+    assets.extend(selection.assets());
     store
         .download(&assets, on_progress, cancellation.clone())
         .await?;
@@ -589,6 +612,11 @@ pub async fn prepare_with(
             .ok_or(Error::AssetsMissing)?;
         indexing::start_cuda(model).map_err(|error| Error::CudaStart(error.to_string()))?;
     }
+    let ocr = if selection.ocr {
+        Some(Arc::new(load_ocr(&store).await?))
+    } else {
+        None
+    };
     indexing::init_ml_runtime(model_paths.clone());
 
     Ok(Runtime {
@@ -596,9 +624,23 @@ pub async fn prepare_with(
         selection,
         execution: config.execution,
         face_detector: config.face_detector.clone(),
+        ocr,
         ort_library_path,
         _lease: lease,
     })
+}
+
+/// Loads the downloaded text recognition models with the execution
+/// [`configure_execution`] set, so that CUDA has to start for them too.
+async fn load_ocr(store: &AssetStore) -> Result<OcrEngine> {
+    let paths = ocr::assets::ensure_models(store, true)
+        .await
+        .map_err(|error| Error::Ocr(error.to_string()))?;
+    let engine = OcrEngine::new(paths).map_err(|error| Error::Ocr(error.to_string()))?;
+    engine
+        .load_models()
+        .map_err(|error| Error::Ocr(error.to_string()))?;
+    Ok(engine)
 }
 
 /// Prepares ONNX Runtime and the CLIP text model.
@@ -1229,7 +1271,8 @@ mod tests {
             Selection {
                 faces: true,
                 clip: true,
-                pets: false
+                pets: false,
+                ocr: false,
             }
         );
         assert_eq!(
@@ -1237,17 +1280,23 @@ mod tests {
             Selection {
                 faces: true,
                 clip: true,
-                pets: true
+                pets: true,
+                ocr: false,
             }
         );
+        assert!(Selection::indexing(false).with_ocr(true).ocr);
         assert!(!Selection::indexing(false).is_empty());
-        assert!(
-            Selection {
-                faces: false,
-                clip: false,
-                pets: false
-            }
-            .is_empty()
+        let nothing = Selection {
+            faces: false,
+            clip: false,
+            pets: false,
+            ocr: false,
+        };
+        assert!(nothing.is_empty());
+        assert!(!nothing.with_ocr(true).is_empty());
+        assert_eq!(
+            Selection::indexing(false).with_ocr(true).assets().len(),
+            Selection::indexing(false).assets().len() + ocr::assets::model_assets().len()
         );
     }
 
@@ -1529,6 +1578,10 @@ mod tests {
         }
         assert!(is_indexing_downloaded(root.path(), Selection::indexing(false)).unwrap());
         assert!(!is_indexing_downloaded(root.path(), Selection::indexing(true)).unwrap());
+        assert!(
+            !is_indexing_downloaded(root.path(), Selection::indexing(false).with_ocr(true))
+                .unwrap()
+        );
     }
 
     #[test]

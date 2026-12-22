@@ -8,6 +8,7 @@ use ente_ml::indexing::{
     AnalyzeImageRequest, FaceDetectionMode, ImageSource, RunClipTextRequest, analyze_image,
     check_face_detector, run_clip_text,
 };
+use ente_ml::ocr::DetectTextInBytesRequest;
 use ente_ml::types::FaceResult;
 use ente_photos_ml::CancellationToken;
 use ente_photos_ml::runtime::{
@@ -294,4 +295,50 @@ async fn tiled_detection_finds_smaller_faces_and_custom_detectors_are_checked() 
         .await,
         Err(Error::FaceDetectorFormat { .. })
     ));
+}
+
+#[tokio::test]
+async fn the_text_in_a_photo_is_read_from_its_bytes() {
+    if is_static_build() {
+        return;
+    }
+    let _runtime = RUNTIME.lock().await;
+    let assets_root = assets_root();
+    let selection = Selection::indexing(false).with_ocr(true);
+    let runtime = prepare(&assets_root, selection, false, |_| {})
+        .await
+        .expect("prepare CPU indexing runtime with OCR");
+    assert!(is_indexing_downloaded(&assets_root, selection).unwrap());
+    let engine = runtime.ocr().expect("the OCR engine is loaded").clone();
+
+    let sign = include_bytes!("fixtures/bakery-sign.png");
+    let read = engine
+        .detect_text_in_bytes(&DetectTextInBytesRequest {
+            image: sign,
+            include_all_confidence_scores: false,
+        })
+        .expect("read the sign");
+    assert_eq!((read.image_width, read.image_height), (1200, 400));
+    assert_eq!(
+        ente_photos_ml::caption::ocr_text(&read.blocks).as_deref(),
+        Some("BAKERY · OPEN DAILY"),
+        "{:?}",
+        read.blocks
+    );
+    assert!(
+        engine
+            .detect_text_in_bytes(&DetectTextInBytesRequest {
+                image: b"not an image",
+                include_all_confidence_scores: false,
+            })
+            .is_err()
+    );
+    drop(engine);
+    runtime.release();
+
+    let without = prepare(&assets_root, Selection::indexing(false), false, |_| {})
+        .await
+        .expect("prepare CPU indexing runtime");
+    assert!(without.ocr().is_none());
+    without.release();
 }

@@ -9,7 +9,7 @@ use super::tensor::{BgrNormalization, write_bgr_planes};
 use crate::cv;
 use crate::cv::image::{Contour, ImageU8};
 use crate::error::{MlError, MlResult};
-use crate::inference::SessionRunError;
+use crate::inference::{ProviderUsage, SessionRunError};
 
 const MAX_INPUT_SIDE: i32 = 960;
 const INPUT_STRIDE: i32 = 32;
@@ -37,6 +37,8 @@ pub struct ProbabilityMap {
 pub(crate) struct TextDetection {
     pub(crate) candidates: Vec<DetectionCandidate>,
     pub(crate) probability_map: ProbabilityMap,
+    /// What ran the detector.
+    pub(crate) usage: ProviderUsage,
 }
 
 pub(crate) struct TextDetector {
@@ -69,7 +71,7 @@ impl TextDetector {
         let resized = cv::resize_u8(working, input_width, input_height, cv::Interp::Bilinear)
             .map_err(MlError::Preprocess)?;
         let input = normalized_bgr_planes(&resized)?;
-        let values = self.infer(&input, input_width, input_height)?;
+        let (values, usage) = self.infer(&input, input_width, input_height)?;
         let probability_map = ProbabilityMap {
             width: input_width as usize,
             height: input_height as usize,
@@ -86,14 +88,15 @@ impl TextDetector {
         Ok(TextDetection {
             candidates,
             probability_map,
+            usage,
         })
     }
 
-    fn infer(&self, input: &[f32], width: i32, height: i32) -> MlResult<Vec<f32>> {
+    fn infer(&self, input: &[f32], width: i32, height: i32) -> MlResult<(Vec<f32>, ProviderUsage)> {
         let expected_shape = [1i64, 1, 960, 960];
         let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         let inputs = super::context::detector(input, height as usize, width as usize);
-        let (values, _usage) = session.run(|session| {
+        session.run(|session| {
             let (shape, values) = super::context::infer(session, &inputs)?;
             if shape != expected_shape || values.len() != 960 * 960 {
                 return Err(SessionRunError::from(MlError::CorruptModel(format!(
@@ -107,8 +110,7 @@ impl TextDetector {
                 .take(height as usize)
                 .flat_map(|row| row[..width as usize].iter().copied())
                 .collect())
-        })?;
-        Ok(values)
+        })
     }
 }
 

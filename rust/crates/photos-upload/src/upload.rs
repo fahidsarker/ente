@@ -15,6 +15,7 @@ use ente_core::{
     crypto::{Header, Key, blob, secretbox},
     http::{self, Http, RetryProfile},
 };
+use ente_photos::public_metadata::MagicMetadata;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -535,8 +536,8 @@ async fn upload_prepared(
     } = prepared;
     let metadata = blob::encrypt_json(&assembled.metadata, key)?;
     let private = archived.then(|| serde_json::json!({ "visibility": ARCHIVED }));
-    let magic_metadata = MagicMetadata::new(&private, key)?;
-    let pub_magic_metadata = MagicMetadata::new(&assembled.public, key)?;
+    let magic_metadata = seal_magic_metadata(&private, key)?;
+    let pub_magic_metadata = seal_magic_metadata(&assembled.public, key)?;
     let thumbnail = blob::encrypt(&thumbnail.jpeg, key)?;
     let album = to.album;
     let wrapped_key = secretbox::encrypt(key.as_bytes(), &album.key);
@@ -566,29 +567,14 @@ async fn upload_prepared(
     Ok(created.id)
 }
 
-#[derive(Serialize)]
-struct MagicMetadata {
-    version: u8,
-    count: usize,
-    data: String,
-    header: String,
-}
-
-impl MagicMetadata {
-    /// `None` when `fields` serialize to nothing.
-    fn new(fields: &impl Serialize, key: &Key) -> Result<Option<Self>, Error> {
-        let fields = serde_json::to_value(fields)?;
-        let count = fields.as_object().map_or(0, serde_json::Map::len);
-        if count == 0 {
-            return Ok(None);
+/// Encrypts `fields` as new magic metadata; `None` when they serialize to
+/// nothing.
+fn seal_magic_metadata(fields: &impl Serialize, key: &Key) -> Result<Option<MagicMetadata>, Error> {
+    match serde_json::to_value(fields)? {
+        serde_json::Value::Object(fields) if !fields.is_empty() => {
+            Ok(Some(MagicMetadata::seal(&fields, 1, key)?))
         }
-        let encrypted = blob::encrypt_json(&fields, key)?;
-        Ok(Some(Self {
-            version: 1,
-            count,
-            data: b64::encode(&encrypted.encrypted_data),
-            header: b64::encode(encrypted.decryption_header.as_bytes()),
-        }))
+        _ => Ok(None),
     }
 }
 

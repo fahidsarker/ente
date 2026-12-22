@@ -460,6 +460,7 @@ Network errors never mark a file as failed. The CLI retries, then leaves the fil
 - `failedByReason`: an object with a count per reason, such as `decode` or `too_large`.
 - `faces`, `petsIndexed`, `clusteredFaces`, `peopleUpdated`, and `peopleConflicts` (people changed elsewhere meanwhile; run again to update them).
 - `filesUpgraded` and `facesAdded`: with [`--override`](#add-faces-to-photos-other-devices-indexed), how many files other devices indexed got faces added, and how many faces they got. `notUpgraded`: how many of those files were left as they were because their face results are for an image of another size.
+- `captioned`, `noText` and `captionFull`: with [`--ocr`](#add-the-text-in-photos-to-their-captions), how many photos got their text in their caption, had no text, or had a caption without room for their text.
 - `accelerator`: `coreml`, `webgpu`, `cuda` or `cpu`, or `null` when nothing was indexed.
 
 ### See what is indexed
@@ -586,6 +587,28 @@ ente photos ml index --cuda --override
 Linux x64 builds include CUDA support, so no extra build option is needed. If a Colab image lacks a CUDA or cuDNN library, install it with `pip install nvidia-cudnn-cu12 nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-curand-cu12 nvidia-cuda-nvrtc-cu12` and add the `lib` folders of those packages to `LD_LIBRARY_PATH`. To avoid downloading the models and runtime in every session, point the CLI home at Google Drive with `ENTE_CLI_HOME`. Markers are saved with each file's results on your account, so a new session skips the files that are done.
 
 To index your photos there, the CLI decrypts them on that machine, as it does on your computer; with Colab, that is a machine run by Google. Log out (`ente account logout`) when you're done.
+
+### Add the text in photos to their captions
+
+With `--ocr`, `ml index` also reads the text in your photos, such as signs, documents and screenshots, and adds it to their captions. Every Ente app shows captions and finds photos by them, so you can search for a word in a photo:
+
+```sh
+ente photos ml index --ocr
+```
+
+The text goes after your own caption and a blank line, in a section that starts with `Text in photo: `, with the lines of text joined by ` · `:
+
+```
+Trip
+
+Text in photo: BAKERY · OPEN DAILY
+```
+
+Only text read with confidence counts, and a photo needs at least 4 letters or digits of it to get a section. Captions in the apps hold up to 5,000 characters, so long text is shortened at a word and ends with `…`; a caption that is already that long is left as it is. Your own caption is never changed.
+
+Each photo is read once, and the results record it (`cliEnhance` in the file's machine learning data, which the apps ignore), so later runs, also on another computer, skip it. If you delete or edit the section, it stays that way. `--ocr` reads photos and Live Photos you own, whether they were indexed already or not, but not videos, and never changes photos others share with you. The first run with `--ocr` downloads the text recognition models, about 23 MB, and reads every photo you own once, which needs its original downloaded.
+
+Captions sync like any other edit, so the apps show them on all your devices. Saving a caption changes the file, so after the first large run the apps sync many files.
 
 ### Pets
 

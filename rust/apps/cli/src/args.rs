@@ -1326,6 +1326,11 @@ input and output format (YOLOv5-face: input 1x3x640x640, rows of 16 values); the
 Files another device already indexed keep their results. --override also looks for faces in those you own, and adds
 the faces it finds to theirs: it never removes or changes a face already there, so named people keep their faces.
 A file is looked at again only when it was not yet done with this face detector, which is recorded in its results.
+--ocr also reads the text in your own photos and Live Photos (not videos) and adds it to their captions, which every Ente
+app shows and searches: after your caption and a blank line comes a section starting \"Text in photo: \", with the
+lines of text joined by \" · \". Captions stay within the apps' 5,000 characters, so long text is shortened. Each photo is read
+once, which is recorded in its results, so a section you delete or edit stays that way. Photos others share with you are
+never changed. The first run with --ocr also downloads the text recognition models (about 23 MB).
 Afterwards, groups similar faces and adds the new faces to the people you named in the Ente apps.
 Camera RAW, HEIC and similar files the decoder can't read are converted with sips on macOS, or vips if it is installed.
 A file that can't be indexed because of the file itself is listed as failed and skipped by later runs, until --retry-failed.
@@ -1337,7 +1342,8 @@ To keep a Mac awake overnight, run it as `caffeinate -i ente photos ml index`.
 Progress goes to stderr. With --json, returns a summary object: complete (boolean); stopped (string or null);
 files, selected, indexed, alreadyIndexed, failed, retryLater, conflicts, faces, petsIndexed, clusteredFaces, peopleUpdated,
 filesUpgraded (files that got faces with --override), facesAdded (faces they got), notUpgraded (files --override had to leave
-as they were, because their face results are for another image size) (integers);
+as they were, because their face results are for another image size), captioned (photos --ocr added text to),
+noText (photos --ocr found no text in), captionFull (photos whose caption had no room for their text) (integers);
 failedByReason (object of counts); accelerator (coreml, webgpu, cuda, cpu or null).
 Exits 1 when the run stops early (Ctrl-C, network, an error) or a named person could not be updated; failed files don't change it.
 
@@ -1345,7 +1351,8 @@ Examples:
   ente photos ml index
   ente photos ml index --album Holidays --log ml-index.log
   ente photos ml index --retry-failed --cpu
-  ente photos ml index --cuda --override";
+  ente photos ml index --cuda --override
+  ente photos ml index --ocr";
 
 const ML_STATUS_HELP: &str = "Refreshes Photos data first; --offline reads previously synced data.
 Counts the machine learning results saved for your own photos, videos and Live Photos, including hidden ones; files others share with you are not counted.
@@ -1456,6 +1463,11 @@ pub struct MlIndexArgs {
         help = "Also add faces to your files other devices indexed, keeping their faces"
     )]
     pub override_faces: bool,
+    #[arg(
+        long,
+        help = "Also add the text in your photos to their captions, which the Ente apps search"
+    )]
+    pub ocr: bool,
     #[arg(long, help = "Also find pets; pet results stay on this computer")]
     pub pets: bool,
     #[arg(long, help = "Try again the files that failed in earlier runs")]
