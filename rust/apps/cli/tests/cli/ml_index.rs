@@ -318,3 +318,49 @@ fn ml_index_search_needs_machine_learning_on() {
     assert!(!home.dir.path().join("assets").exists());
     off.assert();
 }
+
+/// Released macOS builds are signed with the hardened runtime, which stops
+/// them from loading ONNX Runtime.
+#[cfg(target_os = "macos")]
+#[test]
+fn ml_index_a_hardened_build_stops_before_using_the_network_or_storage() {
+    let home = TestHome::new();
+    let binaries = tempfile::tempdir().unwrap();
+    let hardened = binaries.path().join("ente");
+    fs::copy(cli_binary(), &hardened).unwrap();
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["--force", "--options", "runtime", "--sign", "-"])
+        .arg(&hardened)
+        .output()
+        .unwrap();
+    success(signed);
+    let run = |args: &[&str]| {
+        Command::new(&hardened)
+            .env_clear()
+            .env("ENTE_CLI_HOME", home.dir.path())
+            .env("ENTE_CLI_VAULT_KEY", b64::encode(home.key.as_bytes()))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    let log = home.dir.path().join("ml.log");
+    for args in [
+        &["photos", "ml", "index", "--log", log.to_str().unwrap()][..],
+        &["photos", "ml", "search", "beach"],
+        &["--offline", "photos", "ml", "search", "beach"],
+    ] {
+        let error = failure(&run(args));
+        assert!(
+            error.contains(
+                "this build of ente can't load the machine learning runtime (macOS blocks it in released builds); build ente from source"
+            ),
+            "{error}"
+        );
+    }
+    // There is no account: a command that gets further says so.
+    assert_eq!(fs::read_dir(home.dir.path()).unwrap().count(), 0);
+    let error = failure(&run(&["photos", "ml", "status"]));
+    assert!(!error.contains("can't load"), "{error}");
+}

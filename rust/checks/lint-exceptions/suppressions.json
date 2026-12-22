@@ -55,6 +55,7 @@
     "rust/crates/ml/src/ocr/mod.rs": ["clippy::expect_used"],
     "rust/crates/ml/src/pet/preprocess.rs": ["clippy::expect_used"],
     "rust/crates/ml/tests/ml_indexing.rs": ["dead_code"],
+    "rust/crates/photos-ml/src/library_validation.rs": ["unsafe_code"],
     "rust/crates/photos/src/db.rs": ["clippy::expect_used"],
     "rust/crates/space/src/transport.rs": [
         "clippy::trivially_copy_pass_by_ref"

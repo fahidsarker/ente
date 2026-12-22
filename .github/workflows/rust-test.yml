@@ -74,10 +74,10 @@ jobs:
                   GITHUB_TOKEN: ${{ github.token }}
 
             # Avoid unifying SQLCipher into other packages' SQLite tests.
-            - run: cargo test --locked -p ente-cli --features museum
+            - run: cargo test --locked -p ente-cli --features museum,ml-assets
               if: matrix.suite == 'cli'
               env:
                   GITHUB_TOKEN: ${{ github.token }}
 
-            - run: apps/cli/scripts/test-with-keyring-linux.sh --features museum
+            - run: apps/cli/scripts/test-with-keyring-linux.sh --features museum,ml-assets
               if: matrix.suite == 'cli'

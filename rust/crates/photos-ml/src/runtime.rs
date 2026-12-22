@@ -11,6 +11,8 @@ use ente_ml::indexing;
 use flate2::read::GzDecoder;
 use tar::Archive;
 
+use crate::library_validation;
+
 /// Pinned ONNX Runtime release version. Keep in sync with `desktop/scripts/ort.js`.
 pub const ORT_VERSION: &str = "1.31.0-r1";
 
@@ -174,6 +176,8 @@ impl OrtArchive {
 pub enum Error {
     #[error("static musl builds cannot dynamically load ONNX Runtime")]
     StaticBuild,
+    #[error("macOS library validation stops this build from loading ONNX Runtime")]
+    LibraryValidation,
     #[error("unsupported platform for ONNX Runtime: {os}-{arch}")]
     UnsupportedPlatform {
         os: &'static str,
@@ -283,9 +287,13 @@ pub const fn is_static_build() -> bool {
     cfg!(all(target_env = "musl", target_feature = "crt-static"))
 }
 
+/// Checks that this build can load ONNX Runtime, without needing the library.
 pub fn ensure_dynamic_loading_supported() -> Result<()> {
     if is_static_build() {
         return Err(Error::StaticBuild);
+    }
+    if library_validation::is_enforced() {
+        return Err(Error::LibraryValidation);
     }
     Ok(())
 }

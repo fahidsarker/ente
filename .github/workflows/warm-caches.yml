@@ -71,7 +71,7 @@ jobs:
 
             - run: cargo test --locked --workspace --exclude ente-cli --features museum,ente-ml/ml-assets --no-run
 
-            - run: cargo test --locked -p ente-cli --features museum --no-run
+            - run: cargo test --locked -p ente-cli --features museum,ml-assets --no-run
 
             - run: node .github/actions/restore-rust-target/mtimes.mjs save
               working-directory: ${{ github.workspace }}
@@ -94,6 +94,11 @@ jobs:
                       ~/.cache/.theseus/postgresql
 
             - run: cargo test --locked --workspace --exclude ente-cli --features museum,ente-ml/ml-assets
+              env:
+                  GITHUB_TOKEN: ${{ github.token }}
+
+            # Adds the models that only the CLI tests use to rust/.cache.
+            - run: cargo test --locked -p ente-cli --features museum,ml-assets -- ml_index
               env:
                   GITHUB_TOKEN: ${{ github.token }}
 

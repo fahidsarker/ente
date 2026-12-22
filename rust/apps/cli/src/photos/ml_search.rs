@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     ml,
-    ml_index::{STATIC_BUILD, progress::Progress},
+    ml_index::{ensure_runtime_loads, progress::Progress},
     photo_time,
     replica::Replica,
 };
@@ -31,7 +31,7 @@ const NO_MODEL: &str = "the search model has not been downloaded; run the comman
 /// Checks that this build, and with --offline this computer, can run the
 /// model, before anything is synced.
 pub fn validate(options: &Options) -> Result<()> {
-    ensure!(!runtime::is_static_build(), STATIC_BUILD);
+    ensure_runtime_loads()?;
     if options.offline {
         let assets = home::application_home()?.join("assets");
         ensure!(runtime::is_clip_text_downloaded(&assets)?, NO_MODEL);

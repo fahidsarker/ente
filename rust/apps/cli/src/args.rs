@@ -1303,7 +1303,7 @@ Box and landmark coordinates are fractions of the image width and height.
 With --embeddings, each face also has embedding, and each line has clip, an object with embedding, or null without CLIP results.
 An embedding is an object with scale (number) and values (integers from -127 to 127); each value times scale approximates the original.
 With --embedding-format float32, it is an array of numbers, the values the Ente apps stored.
-Files `ml index --pets` scanned on this device also have petFaces and petBodies, arrays of id (string); species (integer); score (number); detection (box, and landmarks for faces).
+Files `ml index --pets` scanned on this device also have petFaces and petBodies, arrays of id (string); species (integer: 0 dog, 1 cat in petFaces; 16 dog, 15 cat in petBodies); score (number); detection (box, and landmarks for faces).
 
 Examples:
   ente photos ml export > ml.jsonl
@@ -1316,6 +1316,7 @@ Files others share with you are not indexed. Videos are indexed from their thumb
 Requires machine learning to be on for your account (`ente photos ml enable`).
 The first run downloads the machine learning models and runtime, a few hundred MB, shared by every account on this computer.
 Runs the models on the GPU when it can (CoreML on macOS, WebGPU elsewhere); --cpu runs them on the CPU only.
+Released builds for macOS and Linux can't run it; build ente from source there.
 Up to 4 files are downloaded at a time, and one is analysed at a time. Files are indexed newest first.
 Afterwards, groups similar faces and adds the new faces to the people you named in the Ente apps.
 Camera RAW, HEIC and similar files the decoder can't read are converted with sips on macOS, or vips if it is installed.
@@ -1370,6 +1371,7 @@ Covers your own files, including hidden and archived ones; files others share wi
 To find files by words in their name or caption, use `ente photos file list --search`.
 Requires machine learning to be on for your account.
 The first search downloads the text model and runtime, shared by every account on this computer; --offline works after that.
+Released builds for macOS and Linux can't run it; build ente from source there.
 SCORE is the similarity of the file to TEXT; files below 0.175 are left out.
 With --json, returns an array of files with the fields of `file list`, and score (number).
 

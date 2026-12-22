@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
 use ente_core::{Session, http::Http};
 use ente_photos::{ml_consent, ml_data};
@@ -50,7 +50,8 @@ const JOBS: usize = 4;
 /// Files in a row that fail with network errors before the run stops.
 const NETWORK_STREAK: usize = 10;
 const CLIENT: &str = concat!("io.ente.cli/", env!("CARGO_PKG_VERSION"));
-pub(super) const STATIC_BUILD: &str = "this build of ente can't load the machine learning runtime (static Linux builds can't); build ente from source, or use a build linked against glibc";
+const STATIC_BUILD: &str = "this build of ente can't load the machine learning runtime (static Linux builds can't); build ente from source, or use a build linked against glibc";
+const HARDENED_BUILD: &str = "this build of ente can't load the machine learning runtime (macOS blocks it in released builds); build ente from source";
 const CONSENT_OFF: &str = "machine learning is off for this account; turn it on in the Ente Photos app under Settings > Machine learning to index your photos, or run `ente photos ml enable`";
 
 /// Why a run stopped before every file was tried.
@@ -114,6 +115,16 @@ impl Streak {
     }
 }
 
+/// Checks that this build can load the machine learning runtime, which
+/// released Linux and macOS builds can't, before anything is downloaded.
+pub(super) fn ensure_runtime_loads() -> Result<()> {
+    runtime::ensure_dynamic_loading_supported().map_err(|error| match error {
+        runtime::Error::StaticBuild => anyhow!(STATIC_BUILD),
+        runtime::Error::LibraryValidation => anyhow!(HARDENED_BUILD),
+        error => error.into(),
+    })
+}
+
 pub async fn run(
     args: &MlIndexArgs,
     album: Option<&str>,
@@ -124,7 +135,7 @@ pub async fn run(
         !options.offline,
         "ml index requires network access; remove --offline"
     );
-    ensure!(!runtime::is_static_build(), STATIC_BUILD);
+    ensure_runtime_loads()?;
     // Before logging in, so that the log also records failures there.
     let log = args.log.as_deref().map(LogFile::open).transpose()?;
     let report = Report::new(log);
@@ -549,7 +560,6 @@ impl Indexer<'_> {
         match prepared {
             Ok(prepared) => Ok(Ok(prepared)),
             Err(_) if cancellation.is_cancelled() => Ok(Err(Stop::Interrupted)),
-            Err(runtime::Error::StaticBuild) => bail!(STATIC_BUILD),
             Err(error) => {
                 Err(anyhow::Error::from(error)
                     .context("cannot prepare the machine learning models"))

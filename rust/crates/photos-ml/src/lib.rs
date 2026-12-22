@@ -6,6 +6,7 @@ pub mod cluster;
 pub mod convert;
 pub mod crop;
 pub mod index;
+mod library_validation;
 pub mod runtime;
 pub mod search;
 pub mod select;

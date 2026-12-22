@@ -59,9 +59,10 @@ Your data in Ente and exported files are untouched. If you have an existing Phot
 - `no local data; run the command online first` (also `no local Photos data` and `no local Auth data`): `--offline` only reads what an earlier online run synced. Run the command once without `--offline`.
 - `files for album "Holidays" have not finished syncing; run the command online first`: the last online run did not finish that album.
 - `location data has not been downloaded; run the command online first`: places need location data that the CLI downloads the first time you run `place list`, `--place` or `--country` online.
-- `no local people data; run the command online first`: run `people list`, `--person`, `similar list`, `ml export`, `rewind` or `memories list` online once. The CLI also removes synced people and machine learning data when it finds machine learning turned off for your account.
-- `no local machine learning data; run the command online first`: run `discover list`, `--discover`, `similar list`, `ml export`, `rewind` or `memories list` online once. The CLI also removes synced people and machine learning data when it finds machine learning turned off for your account.
+- `no local people data; run the command online first`: run `people list`, `people clusters`, `--person`, `similar list`, `ml export`, `ml status`, `rewind` or `memories list` online once. The CLI also removes synced people and machine learning data when it finds machine learning turned off for your account.
+- `no local machine learning data; run the command online first`: run `discover list`, `--discover`, `similar list`, `people clusters`, `ml export`, `ml status`, `ml search`, `rewind` or `memories list` online once. The CLI also removes synced people and machine learning data when it finds machine learning turned off for your account.
 - `machine learning data for some selected files has not been downloaded`: the list shows what is stored but is incomplete. Run the same command online. If the server cannot return some files' results, online runs name those files, report `machine learning data for some selected files could not be downloaded`, and keep trying them.
+- `the search model has not been downloaded; run the command online first`: run `ml search` online once; it downloads the text model.
 - `cannot download machine learning data`: a download request failed. The command still lists what it has, and the next online run continues the download.
 - `cannot build the machine learning index`: the CLI could not build its search index, for example because the disk is full. Discover then searched the downloaded results directly, Rewind may pick near-duplicate photos, and `memories list` left out memories of people and themes and exited with an error. Free up space; the next run builds the index.
 - `cannot update the machine learning index`: the downloaded results were saved, but the search index could not take them. The next Discover or `similar list` run rebuilds the index; if that also fails, Discover searches the downloaded results directly.
@@ -74,6 +75,10 @@ Your data in Ente and exported files are untouched. If you have an existing Phot
 - `machine learning is off for this account, but the people and machine learning data on this device could not be removed`: Rewind and `memories list` stop instead of reporting. Check that the CLI home is writable and run it again to remove the data.
 - `cannot open the local machine learning data; run the command online to download it again` and `the local machine learning data is damaged; run the command online to download it again`: run the command online. It deletes the local machine learning data and downloads it again.
 - `download requires network access` and `export requires network access; remove --offline`: these commands always need the network.
+
+## Machine learning cannot run
+
+- `this build of ente can't load the machine learning runtime`: the released builds for macOS and Linux cannot run `ml index` and `ml search`. [Build the CLI from source](./install.md#build-from-source); on Linux, use a glibc-based system.
 
 ## Pending uploads cannot be reviewed
 

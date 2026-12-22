@@ -25,5 +25,5 @@ cargo codegen napi    # Regenerate bindings used by Desktop (Electron) apps
 
 # Run integration tests against a local Museum
 cargo test --workspace --exclude ente-cli --features museum,ente-ml/ml-assets
-cargo test -p ente-cli --features museum
+cargo test -p ente-cli --features museum,ml-assets
 ```
